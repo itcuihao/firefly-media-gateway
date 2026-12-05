@@ -55,25 +55,32 @@ type Config struct {
 	// 缓存配置
 	CacheDir      string // 本地缓存根目录（默认 data/cache）
 	CacheMaxBytes int64  // 本地缓存最大字节数（默认 20GB）
+
+	// 媒体加工配置
+	FFmpegConcurrency int // ffmpeg 全局并发数（默认 2，范围 1~8）
 }
 
 func Load() (Config, error) {
 	cfg := Config{
-		ListenAddr:       getenv("APP_LISTEN_ADDR", ":8080"),
-		DatabaseURL:      strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		AuthToken:        strings.TrimSpace(os.Getenv("MEDIA_GATEWAY_TOKEN")),
-		PublicBaseURL:    strings.TrimRight(getenv("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
-		StorageMode:      StorageMode(strings.ToLower(getenv("STORAGE_MODE", "direct"))),
+		ListenAddr:         getenv("APP_LISTEN_ADDR", ":8080"),
+		DatabaseURL:        strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		AuthToken:          strings.TrimSpace(os.Getenv("MEDIA_GATEWAY_TOKEN")),
+		PublicBaseURL:      strings.TrimRight(getenv("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
+		StorageMode:        StorageMode(strings.ToLower(getenv("STORAGE_MODE", "direct"))),
 		ProviderDefault:    strings.ToLower(getenv("MEDIA_PROVIDER_DEFAULT", "tg")),
 		UploadConcurrency:  intFromEnv("UPLOAD_CONCURRENCY", 3),
 		ServerReadTimeout:  durationFromEnv("SERVER_READ_TIMEOUT_SECONDS", 1800),
 		ServerWriteTimeout: durationFromEnv("SERVER_WRITE_TIMEOUT_SECONDS", 1800),
 		UploadTimeout:      durationFromEnv("UPLOAD_TIMEOUT_SECONDS", 60),
 		TelegramBotToken:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		TelegramChatID:   strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
-		WorkerBaseURL:    strings.TrimSpace(os.Getenv("WORKER_BASE_URL")),
-		WorkerAuthToken:  strings.TrimSpace(os.Getenv("WORKER_AUTH_TOKEN")),
-		CacheDir:         getenv("CACHE_DIR", "data/cache"),
+		TelegramChatID:     strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		WorkerBaseURL:      strings.TrimSpace(os.Getenv("WORKER_BASE_URL")),
+		WorkerAuthToken:    strings.TrimSpace(os.Getenv("WORKER_AUTH_TOKEN")),
+		CacheDir:           getenv("CACHE_DIR", "data/cache"),
+		FFmpegConcurrency:  intFromEnv("FFMPEG_CONCURRENCY", 2),
+	}
+	if cfg.FFmpegConcurrency > 8 {
+		cfg.FFmpegConcurrency = 8
 	}
 
 	cacheMaxGB := intFromEnv("CACHE_MAX_GB", 20)

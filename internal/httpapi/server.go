@@ -55,6 +55,8 @@ type Server struct {
 	sf               singleflight.Group
 	diskCache        *DiskCache
 	workerProviders  sync.Map
+	ffmpegSem        chan struct{}
+	localAddr        string
 }
 
 func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, workerAuthToken, publicBaseURL string, privateRules []string, databaseDriver, storageMode, commit string, logger *log.Logger) *Server {
@@ -76,6 +78,16 @@ func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, w
 	}
 	dc, _ := NewDiskCache(cacheDir, cacheMaxBytes, logger)
 
+	ffmpegConc := 2
+	if v := os.Getenv("FFMPEG_CONCURRENCY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > 8 {
+				n = 8
+			}
+			ffmpegConc = n
+		}
+	}
+
 	srv := &Server{
 		svc:              svc,
 		authToken:        authToken,
@@ -89,6 +101,8 @@ func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, w
 		commit:           commit,
 		logger:           logger,
 		diskCache:        dc,
+		ffmpegSem:        make(chan struct{}, ffmpegConc),
+		localAddr:        ":8080",
 	}
 	if svc != nil {
 		svc.SetOnSingleUpload(srv.WarmUploadedAsset)
@@ -99,6 +113,19 @@ func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, w
 // SetDiskCache overrides the server's disk cache (useful for testing or custom configuration).
 func (s *Server) SetDiskCache(dc *DiskCache) {
 	s.diskCache = dc
+}
+
+// SetFFmpegConfig configures the global ffmpeg worker concurrency and local loopback listen address.
+func (s *Server) SetFFmpegConfig(concurrency int, listenAddr string) {
+	if concurrency > 0 {
+		if concurrency > 8 {
+			concurrency = 8
+		}
+		s.ffmpegSem = make(chan struct{}, concurrency)
+	}
+	if strings.TrimSpace(listenAddr) != "" {
+		s.localAddr = strings.TrimSpace(listenAddr)
+	}
 }
 
 // WarmUploadedAsset caches a newly uploaded single file on local SSD and asynchronously
@@ -139,6 +166,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/media/upload/init", s.withAuth(s.handleUploadInit))
 	mux.HandleFunc("POST /api/v1/media/upload/{uploadId}/chunk", s.withAuth(s.handleUploadChunk))
 	mux.HandleFunc("POST /api/v1/media/upload/{uploadId}/complete", s.withAuth(s.handleUploadComplete))
+	mux.HandleFunc("POST /api/v1/media/extract-clips", s.withAuth(s.handleExtractClips))
+	mux.HandleFunc("POST /api/v1/media/extract-frames", s.withAuth(s.handleExtractFrames))
 	mux.HandleFunc("GET /api/v1/media", s.handleListMedia)
 	mux.HandleFunc("GET /api/v1/media/stats", s.handleGetStats)
 	mux.HandleFunc("GET /api/v1/media/projects", s.handleGetProjects)
@@ -210,8 +239,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		usage = strings.TrimSpace(r.Header.Get("X-Usage"))
 	}
 
-	// Instant deduplication fast-path via X-Content-SHA256 header before reading multipart body
-	if shaHeader := strings.TrimSpace(r.Header.Get("X-Content-SHA256")); len(shaHeader) == 64 {
+	skipResize := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("no_resize")), "true") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("raw")), "true")
+
+	// Instant deduplication fast-path via X-Content-SHA256 header before reading multipart body.
+	// Skip for usage=cover (unless no_resize=true) so resized cover hashes do not collide with raw originals.
+	if shaHeader := strings.TrimSpace(r.Header.Get("X-Content-SHA256")); len(shaHeader) == 64 && (usage != "cover" || skipResize) {
 		if asset, hit, err := s.svc.TryDedupBySHA256(r.Context(), shaHeader, project, usage); err != nil {
 			s.writeDomainError(w, r, err)
 			return
@@ -272,6 +305,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				isMember = true
 			}
 			_ = part.Close()
+		case "no_resize", "raw":
+			b, _ := io.ReadAll(io.LimitReader(part, 256))
+			if strings.EqualFold(strings.TrimSpace(string(b)), "true") {
+				skipResize = true
+			}
+			_ = part.Close()
 		case "file":
 			fileName = part.FileName()
 			declaredContentType = part.Header.Get("Content-Type")
@@ -286,6 +325,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 					DeclaredContentType: declaredContentType,
 					Reader:              part,
 					IsMember:            isMember,
+					SkipResize:          skipResize,
 					OverrideProvider:    overrideProvider,
 				})
 				_ = part.Close()
@@ -334,6 +374,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		DeclaredContentType: declaredContentType,
 		Prepared:            prepared,
 		IsMember:            isMember,
+		SkipResize:          skipResize,
 		OverrideProvider:    overrideProvider,
 	})
 	prepared = nil // ownership transferred to Service.Upload

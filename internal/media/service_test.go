@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -403,6 +407,7 @@ func TestDeleteDeduplication(t *testing.T) {
 }
 
 type emptyReader struct{}
+
 func (emptyReader) Read(p []byte) (n int, err error) {
 	return 0, io.EOF
 }
@@ -410,6 +415,7 @@ func (emptyReader) Read(p []byte) (n int, err error) {
 type errorProvider struct {
 	name string
 }
+
 func (p *errorProvider) Name() string { return p.name }
 func (p *errorProvider) Upload(context.Context, provider.UploadInput) (provider.UploadResult, error) {
 	return provider.UploadResult{}, fmt.Errorf("should not be called")
@@ -417,4 +423,68 @@ func (p *errorProvider) Upload(context.Context, provider.UploadInput) (provider.
 func (p *errorProvider) Delete(context.Context, string, *string) error { return nil }
 func (p *errorProvider) GetAccess(context.Context, string, *string) (provider.AccessResult, error) {
 	return provider.AccessResult{}, nil
+}
+
+func TestMaybeResizeCover(t *testing.T) {
+	// 1. Large 1440x720 JPEG should be scaled down to 720x360
+	largeImg := image.NewRGBA(image.Rect(0, 0, 1440, 720))
+	for y := 0; y < 720; y++ {
+		for x := 0; x < 1440; x++ {
+			largeImg.Set(x, y, color.RGBA{R: uint8(x % 255), G: uint8(y % 255), B: 120, A: 255})
+		}
+	}
+	tmpLarge, err := os.CreateTemp(t.TempDir(), "large-*.jpg")
+	if err != nil {
+		t.Fatalf("create temp jpg: %v", err)
+	}
+	if err := jpeg.Encode(tmpLarge, largeImg, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("encode large jpg: %v", err)
+	}
+	st, _ := tmpLarge.Stat()
+	outFile, newMIME, newSize, newSHA, replaced, err := maybeResizeCover(tmpLarge, "image/jpeg", st.Size())
+	tmpLarge.Close()
+	if err != nil {
+		t.Fatalf("maybeResizeCover failed: %v", err)
+	}
+	if !replaced || outFile == nil {
+		t.Fatalf("expected 1440px cover to be resized")
+	}
+	defer os.Remove(outFile.Name())
+	defer outFile.Close()
+
+	if newMIME != "image/jpeg" || newSize <= 0 || len(newSHA) != 64 {
+		t.Errorf("unexpected resized metadata: mime=%q size=%d shaLen=%d", newMIME, newSize, len(newSHA))
+	}
+	cfg, _, err := image.DecodeConfig(outFile)
+	if err != nil {
+		t.Fatalf("decode resized config: %v", err)
+	}
+	if cfg.Width != 720 || cfg.Height != 360 {
+		t.Errorf("expected 720x360, got %dx%d", cfg.Width, cfg.Height)
+	}
+
+	// 2. Small 400x300 JPEG under threshold should not be upscaled or replaced
+	smallImg := image.NewRGBA(image.Rect(0, 0, 400, 300))
+	tmpSmall, err := os.CreateTemp(t.TempDir(), "small-*.jpg")
+	if err != nil {
+		t.Fatalf("create temp small jpg: %v", err)
+	}
+	if err := jpeg.Encode(tmpSmall, smallImg, &jpeg.Options{Quality: 75}); err != nil {
+		t.Fatalf("encode small jpg: %v", err)
+	}
+	stSmall, _ := tmpSmall.Stat()
+	_, _, _, _, replacedSmall, err := maybeResizeCover(tmpSmall, "image/jpeg", stSmall.Size())
+	tmpSmall.Close()
+	if err != nil {
+		t.Fatalf("maybeResizeCover small failed: %v", err)
+	}
+	if replacedSmall {
+		t.Errorf("expected small 400px cover not to be upscaled/replaced")
+	}
+
+	// 3. Animated WebP signature must be detected and skipped
+	animWebP := []byte("RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00ANIM")
+	if !isAnimatedWebP(animWebP) {
+		t.Errorf("expected isAnimatedWebP to return true for animated WebP header")
+	}
 }

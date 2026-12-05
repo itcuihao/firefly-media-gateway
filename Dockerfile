@@ -27,8 +27,12 @@ ARG VERSION=unknown
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
       -ldflags "-X main.commit=${VERSION}" -o /out/media-gateway ./cmd/server
 
-# ---- Stage 3: Minimal runtime ----
-FROM gcr.io/distroless/static-debian12
+# ---- Stage 3: Runtime with ffmpeg (libwebp_anim + ffprobe) ----
+FROM debian:12-slim
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg ca-certificates tzdata && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY --from=builder /out/media-gateway /app/media-gateway
 

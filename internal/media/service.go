@@ -1,16 +1,18 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"image"
 	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,15 +27,15 @@ import (
 )
 
 const (
-	minImageSizeBytes int64 = 100                 // 100 bytes minimum to reject 1x1 transparent dummy PNGs (e.g. 67B) and empty files
+	minImageSizeBytes int64 = 100                // 100 bytes minimum to reject 1x1 transparent dummy PNGs (e.g. 67B) and empty files
 	maxImageSizeBytes int64 = 10 * 1024 * 1024   // 10MB for images
 	maxVideoSizeBytes int64 = 2000 * 1024 * 1024 // 2GB limit for videos
 	maxAudioSizeBytes int64 = 50 * 1024 * 1024   // 50MB for audio
 	maxFileSizeBytes  int64 = 500 * 1024 * 1024  // 500MB for generic files
 	chunkSize         int64 = 15 * 1024 * 1024   // 15MB per chunk (under Telegram download limit of 20MB)
 
-	accessCacheTTL  = 45 * time.Minute
-	metaCacheTTL    = 15 * time.Minute
+	accessCacheTTL   = 45 * time.Minute
+	metaCacheTTL     = 15 * time.Minute
 	sessionExpireTTL = 2 * time.Hour
 )
 
@@ -123,6 +125,7 @@ type UploadRequest struct {
 	Reader              io.Reader
 	Prepared            *PreparedUpload
 	IsMember            bool // Deprecated: preserved for backward compatibility; all uploads auto-chunk
+	SkipResize          bool // Skip automatic cover resize/compression when true
 	OverrideProvider    provider.StorageProvider
 }
 
@@ -264,6 +267,20 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Asset, error) 
 	}
 	if mediaKind == "file" && sizeBytes > maxFileSizeBytes {
 		return Asset{}, fmt.Errorf("file exceeds %d bytes: %w", maxFileSizeBytes, ErrFileTooLarge)
+	}
+
+	// Auto-resize static cover images to <= 720px width before SHA-256 dedup and upload
+	if mediaKind == "image" && req.Usage == "cover" && !req.SkipResize {
+		if resizedFile, newMIME, newSize, newSHA, replaced, rErr := maybeResizeCover(tmpFile, mimeType, sizeBytes); rErr != nil {
+			log.Printf("cover resize failed, using original image: %v", rErr)
+		} else if replaced {
+			defer os.Remove(resizedFile.Name())
+			defer resizedFile.Close()
+			tmpFile = resizedFile
+			mimeType = newMIME
+			sizeBytes = newSize
+			shaHex = newSHA
+		}
 	}
 
 	// Check if file already exists in active assets (Soft Deduplication - Scheme B)
@@ -686,14 +703,14 @@ func (s *Service) ResolveAccessURL(ctx context.Context, id string) (string, erro
 }
 
 type StreamInfo struct {
-	IsChunked    bool                                                              `json:"isChunked"`
-	StreamURL    string                                                            `json:"streamUrl,omitempty"`
-	Headers      map[string]string                                                 `json:"headers,omitempty"`
-	TotalBytes   int64                                                             `json:"totalBytes"`
-	MIMEType     string                                                            `json:"mimeType"`
-	ChunkCount   int                                                               `json:"chunkCount,omitempty"`
-	ChunkURLs    []string                                                          `json:"chunkUrls,omitempty"`
-	ChunkSize    int64                                                             `json:"chunkSize,omitempty"`
+	IsChunked    bool                                                                         `json:"isChunked"`
+	StreamURL    string                                                                       `json:"streamUrl,omitempty"`
+	Headers      map[string]string                                                            `json:"headers,omitempty"`
+	TotalBytes   int64                                                                        `json:"totalBytes"`
+	MIMEType     string                                                                       `json:"mimeType"`
+	ChunkCount   int                                                                          `json:"chunkCount,omitempty"`
+	ChunkURLs    []string                                                                     `json:"chunkUrls,omitempty"`
+	ChunkSize    int64                                                                        `json:"chunkSize,omitempty"`
 	ResolveChunk func(ctx context.Context, chunkIndex int) (string, map[string]string, error) `json:"-"`
 }
 
@@ -1528,4 +1545,210 @@ func deduceChunkSize(totalSize int64, chunkCount int) int64 {
 	}
 
 	return (totalSize + int64(chunkCount) - 1) / int64(chunkCount)
+}
+
+const (
+	coverMaxWidth       = 720
+	coverCompressThresh = 65 * 1024 // Re-encode unresized covers if larger than 65KB
+	coverJPEGQuality    = 80
+	coverWebPQuality    = 78
+)
+
+// isAnimatedWebP inspects RIFF/WEBP bytes for the VP8X animation flag or ANIM chunk.
+func isAnimatedWebP(data []byte) bool {
+	if len(data) < 16 {
+		return false
+	}
+	if string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return false
+	}
+	if len(data) >= 21 && string(data[12:16]) == "VP8X" && (data[20]&0x02) != 0 {
+		return true
+	}
+	scanLen := len(data)
+	if scanLen > 4096 {
+		scanLen = 4096
+	}
+	return bytes.Contains(data[12:scanLen], []byte("ANIM"))
+}
+
+func isStaticCoverResizableMIME(mimeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/jpeg", "image/jpg", "image/png", "image/webp":
+		return true
+	default:
+		return false
+	}
+}
+
+// maybeResizeCover scales a static cover image down to <= 720px width (never upscaling)
+// and re-encodes it to keep cover payloads compact (~30-60KB).
+func maybeResizeCover(tmpFile *os.File, mimeType string, origSize int64) (outFile *os.File, newMIME string, newSize int64, newSHA string, replaced bool, err error) {
+	if !isStaticCoverResizableMIME(mimeType) || origSize <= 0 {
+		return nil, mimeType, origSize, "", false, nil
+	}
+
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return nil, mimeType, origSize, "", false, fmt.Errorf("seek cover file: %w", err)
+	}
+	origBytes, err := io.ReadAll(io.LimitReader(tmpFile, maxImageSizeBytes+1))
+	if err != nil {
+		return nil, mimeType, origSize, "", false, fmt.Errorf("read cover file: %w", err)
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return nil, mimeType, origSize, "", false, fmt.Errorf("rewind cover file: %w", err)
+	}
+
+	if mimeType == "image/webp" && isAnimatedWebP(origBytes) {
+		return nil, mimeType, origSize, "", false, nil
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(origBytes))
+	if err != nil {
+		return nil, mimeType, origSize, "", false, nil
+	}
+
+	bounds := img.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return nil, mimeType, origSize, "", false, nil
+	}
+
+	needResize := srcW > coverMaxWidth
+	if !needResize && origSize <= coverCompressThresh {
+		return nil, mimeType, origSize, "", false, nil
+	}
+
+	var targetImg image.Image = img
+	if needResize {
+		dstW := coverMaxWidth
+		dstH := int(math.Round(float64(srcH) * float64(dstW) / float64(srcW)))
+		if dstH < 1 {
+			dstH = 1
+		}
+		targetImg = resizeImageBilinear(img, dstW, dstH)
+	}
+
+	var buf bytes.Buffer
+	encodedMIME := mimeType
+
+	switch strings.ToLower(mimeType) {
+	case "image/png":
+		if isImageOpaque(targetImg) {
+			encodedMIME = "image/jpeg"
+			if err := jpeg.Encode(&buf, targetImg, &jpeg.Options{Quality: coverJPEGQuality}); err != nil {
+				return nil, mimeType, origSize, "", false, nil
+			}
+		} else {
+			encodedMIME = "image/png"
+			enc := png.Encoder{CompressionLevel: png.BestCompression}
+			if err := enc.Encode(&buf, targetImg); err != nil {
+				return nil, mimeType, origSize, "", false, nil
+			}
+		}
+	default:
+		// JPEG and static WebP: encode to compact JPEG (30-60KB at <=720px);
+		// downstream browsers requesting WebP still get automatic WebP delivery via DiskCache.
+		encodedMIME = "image/jpeg"
+		if err := jpeg.Encode(&buf, targetImg, &jpeg.Options{Quality: coverJPEGQuality}); err != nil {
+			return nil, mimeType, origSize, "", false, nil
+		}
+	}
+
+	if !needResize && int64(buf.Len()) >= origSize {
+		return nil, mimeType, origSize, "", false, nil
+	}
+
+	resizedFile, err := os.CreateTemp("", "media-cover-*")
+	if err != nil {
+		return nil, mimeType, origSize, "", false, fmt.Errorf("create resized cover temp file: %w", err)
+	}
+	encodedBytes := buf.Bytes()
+	if _, err := resizedFile.Write(encodedBytes); err != nil {
+		resizedFile.Close()
+		_ = os.Remove(resizedFile.Name())
+		return nil, mimeType, origSize, "", false, fmt.Errorf("write resized cover file: %w", err)
+	}
+	if _, err := resizedFile.Seek(0, io.SeekStart); err != nil {
+		resizedFile.Close()
+		_ = os.Remove(resizedFile.Name())
+		return nil, mimeType, origSize, "", false, fmt.Errorf("rewind resized cover file: %w", err)
+	}
+
+	sum := sha256.Sum256(encodedBytes)
+	return resizedFile, encodedMIME, int64(len(encodedBytes)), hex.EncodeToString(sum[:]), true, nil
+}
+
+func isImageOpaque(img image.Image) bool {
+	if op, ok := img.(interface{ Opaque() bool }); ok {
+		return op.Opaque()
+	}
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a != 0xffff {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func resizeImageBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xRatio := float64(srcW) / float64(dstW)
+	yRatio := float64(srcH) / float64(dstH)
+
+	for y := 0; y < dstH; y++ {
+		sy := (float64(y)+0.5)*yRatio - 0.5
+		y0 := int(math.Floor(sy))
+		y1 := y0 + 1
+		wy := sy - float64(y0)
+		if y0 < 0 {
+			y0 = 0
+		}
+		if y1 >= srcH {
+			y1 = srcH - 1
+		}
+		for x := 0; x < dstW; x++ {
+			sx := (float64(x)+0.5)*xRatio - 0.5
+			x0 := int(math.Floor(sx))
+			x1 := x0 + 1
+			wx := sx - float64(x0)
+			if x0 < 0 {
+				x0 = 0
+			}
+			if x1 >= srcW {
+				x1 = srcW - 1
+			}
+
+			r00, g00, b00, a00 := src.At(sb.Min.X+x0, sb.Min.Y+y0).RGBA()
+			r10, g10, b10, a10 := src.At(sb.Min.X+x1, sb.Min.Y+y0).RGBA()
+			r01, g01, b01, a01 := src.At(sb.Min.X+x0, sb.Min.Y+y1).RGBA()
+			r11, g11, b11, a11 := src.At(sb.Min.X+x1, sb.Min.Y+y1).RGBA()
+
+			blend := func(c00, c10, c01, c11 uint32) uint8 {
+				top := float64(c00)*(1-wx) + float64(c10)*wx
+				bot := float64(c01)*(1-wx) + float64(c11)*wx
+				v := (top*(1-wy) + bot*wy) / 257.0
+				if v < 0 {
+					return 0
+				}
+				if v > 255 {
+					return 255
+				}
+				return uint8(math.Round(v))
+			}
+
+			idx := dst.PixOffset(x, y)
+			dst.Pix[idx] = blend(r00, r10, r01, r11)
+			dst.Pix[idx+1] = blend(g00, g10, g01, g11)
+			dst.Pix[idx+2] = blend(b00, b10, b01, b11)
+			dst.Pix[idx+3] = blend(a00, a10, a01, a11)
+		}
+	}
+	return dst
 }
