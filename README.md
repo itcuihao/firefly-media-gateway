@@ -23,6 +23,8 @@ A self-hosted media storage gateway that uses Telegram as unlimited storage back
 ### REST API
 
 - `POST   /api/v1/media/upload` — 上传文件
+- `POST   /api/v1/media/extract-clips` — 从已上传的视频提取动态 WebP
+- `POST   /api/v1/media/extract-frames` — 从已上传的视频提取 JPEG 静帧
 - `GET    /api/v1/media/{mediaId}` — 获取媒体二进制内容
 - `GET    /api/v1/media/{mediaId}/meta` — 获取元数据
 - `GET    /api/v1/media/{mediaId}/stream` — 流式代理（支持 Range）
@@ -30,12 +32,22 @@ A self-hosted media storage gateway that uses Telegram as unlimited storage back
 - `GET    /api/v1/media` — 列举文件
 - `GET    /api/v1/health` — 健康检查
 
+提取接口需要 Bearer Token。使用 `media_id` 或本图库的 `source_url` 指定视频。抽帧传入 `timestamps`（最多 12 个，单位为秒），抽片可传入 `clips`（最多 6 个，每段提供 `start_sec` 和 `end_sec`，时长 0.5–8 秒）。`preview_only: true` 返回内嵌图片供预览，设为 `false` 会保存结果。后台 API 沙盒默认仅预览。
+
+普通 multipart 上传可在查询参数或表单中传入 `no_resize=true`，跳过 `usage=cover` 的服务端封面缩放。API 沙盒的「保留原图」也会关闭浏览器端 WebP 转换。
+
 ### S3 兼容 API
 
-- `PUT    /s3/{bucket}/{project}/{usage}/{filename}` — 上传
-- `GET    /s3/{bucket}?asset_id=xxx` — 下载
-- `DELETE /s3/{bucket}?asset_id=xxx` — 删除
-- `GET    /s3/{bucket}` — 列举
+- `GET    /s3` — 列举兼容桶入口
+- `GET    /s3/{bucket}?list-type=2&prefix={project}/{usage}/&max-keys=20` — 列举对象
+- `PUT    /s3/{bucket}/{project}/{usage}/{filename}` — 单次 PutObject 上传
+- `HEAD   /s3/{bucket}/{key}` — 获取对象元数据
+- `GET    /s3/{bucket}/{key}` — 下载对象，返回重定向
+- `DELETE /s3/{bucket}/{key}` — 删除对象
+
+SDK 端点以 `/s3` 结尾，启用 Path-Style。下载或删除已有对象时，优先使用列举返回的 Key。桶名是兼容入口，列举按项目和用途前缀筛选。当前单次 PutObject 可用，分页令牌及完整 S3 Multipart Upload 工作流尚未实现。
+
+写请求使用网关令牌鉴权。S3 兼容层仅识别签名请求中的 Access Key，未校验 AWS 签名。S3 读接口也未应用 REST 的私有媒体规则。含私有媒体的部署应在入口限制 `/s3` 的访问范围，并通过 REST 媒体接口分发私有内容。
 
 ## 上传限制与流式分片
 
@@ -288,7 +300,7 @@ docker run -d \
 
 ```bash
 # 上传文件
-curl -X POST https://api.example.com/api/v1/media \
+curl -X POST https://api.example.com/api/v1/media/upload \
   -H "Authorization: Bearer $TOKEN" \
   -F "file=@image.jpg" \
   -F "project=myproject" \
@@ -307,10 +319,15 @@ curl -X DELETE https://api.example.com/api/v1/media/{asset_id} \
 
 ```go
 cfg, _ := config.LoadDefaultConfig(context.TODO(),
-    config.WithEndpointURL("https://api.example.com"),
-    config.WithRegion("auto"),
+    config.WithRegion("us-east-1"),
+    config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+        os.Getenv("MEDIA_GATEWAY_TOKEN"), "dummy", "",
+    )),
 )
-client := s3.NewFromConfig(cfg)
+client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+    o.BaseEndpoint = aws.String("https://api.example.com/s3")
+    o.UsePathStyle = true
+})
 
 // 上传
 _, err := client.PutObject(context.TODO(), &s3.PutObjectInput{

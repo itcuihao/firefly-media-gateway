@@ -271,10 +271,11 @@ export async function uploadMediaWithProgress(options: {
   file: File
   project: string
   usage: string
+  noResize?: boolean
   onProgress?: (info: UploadProgressInfo) => void
   signal?: AbortSignal
 }): Promise<MediaAsset> {
-  const { file, project, usage, onProgress, signal } = options
+  const { file, project, usage, noResize, onProgress, signal } = options
   const totalBytes = file.size
   const startTime = performance.now()
 
@@ -303,11 +304,12 @@ export async function uploadMediaWithProgress(options: {
     totalChunks?: number
   }
 
-  // Small files (<= 5MB): single multipart upload with X-Content-SHA256 header skips 3-step handshake
-  if (totalBytes <= 5 * 1024 * 1024) {
+  // Only the single multipart endpoint accepts the no_resize option.
+  if (noResize || totalBytes <= 5 * 1024 * 1024) {
     const form = new FormData()
     if (project) form.append('project', project)
     if (usage) form.append('usage', usage)
+    if (noResize) form.append('no_resize', 'true')
     form.append('file', file)
 
     const headers: Record<string, string> = { ...getAuthAndWorkerHeaders() }

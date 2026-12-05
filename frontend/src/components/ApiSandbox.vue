@@ -8,17 +8,21 @@ const showToast = inject<(msg: string, type?: 'success' | 'error') => void>('sho
 const selectedApi = ref('health')
 
 const apiOptions = [
-  { label: 'GET /api/v1/health (健康检查与系统统计)', value: 'health', icon: 'favorite' },
+  { label: 'GET /api/v1/health (健康检查)', value: 'health', icon: 'favorite' },
   { label: 'GET /api/v1/media (文件列表分页与检索)', value: 'list', icon: 'list' },
   { label: 'GET /api/v1/media/projects (已收录项目分类)', value: 'projects', icon: 'folder' },
   { label: 'GET /api/v1/media/usages (已收录用途标签)', value: 'usages', icon: 'label' },
   { label: 'GET /api/v1/media/{mediaId}/meta (媒体元数据详情)', value: 'meta', icon: 'info' },
   { label: 'POST /api/v1/media/upload (上传媒体文件)', value: 'upload', icon: 'cloud_upload' },
+  { label: 'POST /api/v1/media/extract-clips (视频抽取动态 WebP)', value: 'extract_clips', icon: 'movie' },
+  { label: 'POST /api/v1/media/extract-frames (视频抽取 JPEG 静帧)', value: 'extract_frames', icon: 'image' },
+  { label: 'GET /api/v1/media/stats (媒体统计)', value: 'stats', icon: 'monitoring' },
   { label: 'DELETE /api/v1/media/{mediaId} (删除媒体文件)', value: 'delete', icon: 'delete' },
   { label: 'POST /api/v1/provider/worker/verify (验证 Worker 节点)', value: 'worker_verify', icon: 'cloud_sync' },
   { label: 'POST /api/v1/provider/telegram/chat-ids (获取 TG 群组)', value: 'telegram_chats', icon: 'forum' },
   { label: 'GET /s3 (S3 ListAllMyBuckets 列举桶)', value: 's3_buckets', icon: 'inventory_2' },
-  { label: 'GET /s3/{bucket} (S3 ListObjects 列举对象)', value: 's3_list', icon: 'dataset' }
+  { label: 'GET /s3/{bucket} (S3 ListObjects 列举对象)', value: 's3_list', icon: 'dataset' },
+  { label: 'HEAD /s3/{bucket}/{key} (S3 HeadObject 对象元数据)', value: 's3_head', icon: 'info' }
 ]
 
 // Parameter states
@@ -35,7 +39,17 @@ const sbWorkerUrl = ref('')
 const sbWorkerToken = ref('')
 const sbBucket = ref('default')
 const sbPrefix = ref('')
+const sbS3MaxKeys = ref('')
+const sbS3Key = ref('')
 const sbAutoWebp = ref(true)
+const sbNoResize = ref(false)
+const sbExtractSource = ref('')
+const sbExtractClips = ref('')
+const sbExtractTimestamps = ref('0')
+const sbExtractPreset = ref('standard')
+const sbExtractPreview = ref(true)
+const sbExtractProject = ref('')
+const sbExtractUsage = ref('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const selectedFileName = ref('')
 
@@ -47,8 +61,8 @@ async function loadRecentAssets() {
   if (recentAssets.value.length > 0) return
   loadingRecent.value = true
   try {
-    const data = await apiRequest<{ assets?: any[]; list?: any[] }>('/api/v1/media?limit=6')
-    const items = data.assets || (Array.isArray(data) ? data : [])
+    const data = await apiRequest<{ items?: any[]; assets?: any[] }>('/api/v1/media?limit=6')
+    const items = data.items || data.assets || (Array.isArray(data) ? data : [])
     recentAssets.value = items.slice(0, 6).map((a: any) => ({
       mediaId: a.mediaId || a.id || '',
       project: a.project || 'default',
@@ -85,17 +99,14 @@ const s3Endpoint = computed(() => {
   return `${cleanBase}/s3`
 })
 
-const gatewayToken = computed(() => {
-  return localStorage.getItem('media_gateway_token') || 'firefly'
-})
-
 const activeS3Code = computed(() => {
   const endpoint = s3Endpoint.value
-  const token = gatewayToken.value || 'firefly'
+  const token = '<MEDIA_GATEWAY_TOKEN>'
   
   if (activeS3Client.value === 'aws') {
     return `# 1. 配置 AWS CLI 连接凭证
 aws configure --profile firefly
+aws configure set s3.addressing_style path --profile firefly
 # 交互提示时输入：
 # AWS Access Key ID: ${token}
 # AWS Secret Access Key: dummy
@@ -103,23 +114,23 @@ aws configure --profile firefly
 # Default output format: json
 
 # 2. 列举所有存储桶 (ListBuckets)
-aws --endpoint-url ${endpoint} s3 ls --profile firefly
+aws --endpoint-url "${endpoint}" --profile firefly s3api list-buckets
 
 # 3. 上传文件 (PutObject: 支持 1段、2段、3段前缀)
-# 格式规范: s3://{bucket}/{project}/{usage}/{filename}
-aws --endpoint-url ${endpoint} s3 cp ./image.jpg s3://default/myproject/cover/avatar.jpg --profile firefly
+# 使用单次 PutObject，上传示例小文件
+aws --endpoint-url "${endpoint}" --profile firefly s3api put-object --bucket default --key myproject/cover/avatar.jpg --body ./image.jpg --content-type image/jpeg
 
 # 4. 列出桶内文件 (ListObjects)
-aws --endpoint-url ${endpoint} s3 ls s3://default/ --profile firefly
+aws --endpoint-url "${endpoint}" --profile firefly s3api list-objects-v2 --bucket default --prefix myproject/cover/ --max-keys 20
 
-# 5. 下载/获取文件 (GetObject)
-aws --endpoint-url ${endpoint} s3 cp s3://default/myproject/cover/avatar.jpg ./downloaded.jpg --profile firefly
+# 5. 获取对象元数据
+aws --endpoint-url "${endpoint}" --profile firefly s3api head-object --bucket default --key myproject/cover/avatar.jpg
 
-# 6. 删除文件 (DeleteObject: 直接支持按 S3 Key 原生删除，无需 hack 参数)
-aws --endpoint-url ${endpoint} s3 rm s3://default/myproject/cover/avatar.jpg --profile firefly
+# 6. 下载对象，服务端可能返回重定向
+aws --endpoint-url "${endpoint}" --profile firefly s3api get-object --bucket default --key myproject/cover/avatar.jpg ./downloaded.jpg
 
-# 7. 目录同步 (Sync)
-aws --endpoint-url ${endpoint} s3 sync ./dist/ s3://default/webapp/file/ --profile firefly`
+# 7. 删除示例对象，请先核对 Key
+aws --endpoint-url "${endpoint}" --profile firefly s3api delete-object --bucket default --key myproject/cover/avatar.jpg`
   } else if (activeS3Client.value === 's3cmd') {
     const hostPort = endpoint.replace('http://', '').replace('https://', '').replace('/s3', '')
     return `# 1. 创建 s3cmd 配置文件 (~/.s3cfg)
@@ -128,7 +139,7 @@ access_key = ${token}
 secret_key = dummy
 host_base = ${hostPort}
 host_bucket = ${hostPort}/s3/%(bucket)s
-use_https = False
+use_https = ${endpoint.startsWith('https://') ? 'True' : 'False'}
 signature_v2 = False
 
 # 2. 上传文件 (PutObject)
@@ -141,7 +152,7 @@ s3cmd ls s3://default/
 s3cmd del s3://default/myproject/cover/avatar.jpg`
   } else if (activeS3Client.value === 'mc') {
     return `# 1. 配置 MinIO 客户端别名
-mc alias set firefly ${s3Endpoint.value} ${token} dummy --api S3v4
+mc alias set firefly "${s3Endpoint.value}" "${token}" dummy --api S3v4
 
 # 2. 查看存储桶
 mc ls firefly/
@@ -168,20 +179,20 @@ force_path_style = true
 rclone lsd firefly:
 
 # 3. 拷贝上传文件
-rclone copy ./local-folder/ firefly:default/myproject/cover/
+rclone copyto ./image.jpg firefly:default/myproject/cover/avatar.jpg
 
 # 4. 列出桶内资源
 rclone ls firefly:default/
 
 # 5. 删除文件
-rclone delete firefly:default/myproject/cover/avatar.jpg`
+rclone deletefile firefly:default/myproject/cover/avatar.jpg`
   } else if (activeS3Client.value === 'node') {
     return `// Node.js 使用 AWS SDK v3 访问 Firefly S3 兼容网关
 const { 
   S3Client, 
   PutObjectCommand, 
   ListObjectsV2Command,
-  DeleteObjectCommand 
+  HeadObjectCommand
 } = require("@aws-sdk/client-s3");
 const fs = require("fs");
 
@@ -213,12 +224,12 @@ async function main() {
   }));
   console.log("文件列表:", list.Contents?.map(c => c.Key));
 
-  // 3. 删除文件
-  await s3.send(new DeleteObjectCommand({
+  // 3. 获取对象元数据
+  const metadata = await s3.send(new HeadObjectCommand({
     Bucket: "default",
     Key: "myproject/cover/avatar.jpg"
   }));
-  console.log("删除完成！");
+  console.log("对象大小:", metadata.ContentLength);
 }
 
 main().catch(console.error);`
@@ -283,6 +294,53 @@ const statusPillText = ref('')
 const statusPillStyle = ref({ background: '', color: '' })
 const responseBody = ref('等待发送请求，联调数据将在此实时高亮渲染...')
 const apiLoading = ref(false)
+const extractionImages = ref<{ url: string; label: string }[]>([])
+const isExtraction = computed(() => selectedApi.value === 'extract_clips' || selectedApi.value === 'extract_frames')
+
+const extractionRequest = computed(() => {
+  const clips = selectedApi.value === 'extract_clips'
+  const source = sbExtractSource.value.trim()
+  const sourceField = /^(https?:\/\/|\/)/i.test(source) ? 'source_url' : 'media_id'
+  const body: Record<string, unknown> = {
+    [sourceField]: source || '<mediaId>',
+    preview_only: sbExtractPreview.value
+  }
+  let error = source ? '' : '请输入已上传视频的媒体 ID 或链接'
+  if (!sbExtractPreview.value) {
+    if (sbExtractProject.value.trim()) body.project = sbExtractProject.value.trim()
+    if (sbExtractUsage.value.trim()) body.usage = sbExtractUsage.value.trim()
+  }
+  if (clips) {
+    const ranges = sbExtractClips.value.trim().split(/\r?\n/).filter(line => line.trim()).map(line =>
+      line.trim().split(/[\s,，]+/).map(Number)
+    )
+    if (ranges.length > 6 || ranges.some(([start, end, ...rest]) =>
+      start === undefined || end === undefined || rest.length || !Number.isFinite(start) ||
+      !Number.isFinite(end) || start < 0 || end - start < 0.5 || end - start > 8
+    )) error ||= '最多填写 6 个片段，每行是起止秒数，时长须为 0.5–8 秒'
+    body.preset = sbExtractPreset.value
+    if (ranges.length) body.clips = ranges.map(([start_sec, end_sec]) => ({ start_sec, end_sec }))
+  } else {
+    const values = sbExtractTimestamps.value.trim().split(/[\s,，]+/).filter(Boolean).map(Number)
+    if (!values.length || values.length > 12 || values.some(value => !Number.isFinite(value) || value < 0)) {
+      error ||= '请填写 1–12 个非负时间点，单位为秒'
+    }
+    body.timestamps = values
+  }
+  return { path: `/api/v1/media/extract-${clips ? 'clips' : 'frames'}`, body, error }
+})
+
+const s3Request = computed(() => {
+  const bucket = encodeURIComponent(sbBucket.value.trim() || 'default')
+  if (selectedApi.value === 's3_head') {
+    const key = (sbS3Key.value.trim() || '<key>').split('/').map(encodeURIComponent).join('/')
+    return { path: `/s3/${bucket}/${key}`, method: 'HEAD' }
+  }
+  const params = new URLSearchParams({ 'list-type': '2' })
+  if (sbPrefix.value.trim()) params.set('prefix', sbPrefix.value.trim())
+  if (sbS3MaxKeys.value) params.set('max-keys', String(sbS3MaxKeys.value))
+  return { path: `/s3/${bucket}?${params}`, method: 'GET' }
+})
 
 function onFileChange(e: Event) {
   const target = e.target as HTMLInputElement
@@ -326,8 +384,8 @@ const generatedCurl = computed(() => {
 
   // Auth Header
   const token = localStorage.getItem('media_gateway_token') || ''
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
+  if (token || isExtraction.value || selectedApi.value === 'upload') {
+    headers['Authorization'] = 'Bearer <MEDIA_GATEWAY_TOKEN>'
   }
 
   // Active Worker Overrides
@@ -335,7 +393,7 @@ const generatedCurl = computed(() => {
   const activeWorkerToken = localStorage.getItem('active_worker_token') || ''
   if (activeWorkerUrl) {
     headers['X-Worker-Base-URL'] = activeWorkerUrl
-    headers['X-Worker-Auth-Token'] = activeWorkerToken
+    if (activeWorkerToken) headers['X-Worker-Auth-Token'] = '<WORKER_AUTH_TOKEN>'
     headers['X-Storage-Mode'] = 'proxy'
   }
 
@@ -356,6 +414,13 @@ const generatedCurl = computed(() => {
   } else if (selectedApi.value === 'projects') {
     path = '/api/v1/media/projects'
     method = 'GET'
+  } else if (selectedApi.value === 'stats') {
+    path = '/api/v1/media/stats'
+  } else if (isExtraction.value) {
+    path = extractionRequest.value.path
+    method = 'POST'
+    headers['Content-Type'] = 'application/json'
+    bodyStr = JSON.stringify(extractionRequest.value.body)
   } else if (selectedApi.value === 'usages') {
     path = '/api/v1/media/usages'
     method = 'GET'
@@ -373,72 +438,52 @@ const generatedCurl = computed(() => {
     headers['Content-Type'] = 'application/json'
     bodyStr = JSON.stringify({
       worker_url: sbWorkerUrl.value.trim(),
-      worker_token: sbWorkerToken.value.trim()
+      worker_token: sbWorkerToken.value.trim() ? '<WORKER_AUTH_TOKEN>' : ''
     })
   } else if (selectedApi.value === 'telegram_chats') {
     path = '/api/v1/provider/telegram/chat-ids'
     method = 'POST'
     headers['Content-Type'] = 'application/json'
-    bodyStr = JSON.stringify({ token: sbToken.value.trim() })
+    bodyStr = JSON.stringify({ token: sbToken.value.trim() ? '<TELEGRAM_BOT_TOKEN>' : '' })
   } else if (selectedApi.value === 'upload') {
     path = '/api/v1/media/upload'
     method = 'POST'
     isMultipart = true
-    let fileName = selectedFileName.value || 'file.jpg'
-    const isJpgOrPng = fileName.endsWith('.jpg') || fileName.endsWith('.jpeg') || fileName.endsWith('.png')
-    if (isJpgOrPng && sbAutoWebp.value) {
-      const lastDot = fileName.lastIndexOf('.')
-      if (lastDot !== -1) {
-        fileName = fileName.substring(0, lastDot) + '.webp'
-      } else {
-        fileName = fileName + '.webp'
-      }
-    }
+    const fileName = selectedFileName.value || 'file.jpg'
     if (sbProject.value.trim()) {
       multipartParts.push({ key: 'project', value: sbProject.value.trim() })
     }
     if (sbUsage.value.trim()) {
       multipartParts.push({ key: 'usage', value: sbUsage.value.trim() })
     }
+    if (sbNoResize.value) multipartParts.push({ key: 'no_resize', value: 'true' })
     multipartParts.push({ key: 'file', value: `@${fileName}`, isFile: true })
   } else if (selectedApi.value === 's3_buckets') {
     path = '/s3'
     method = 'GET'
-  } else if (selectedApi.value === 's3_list') {
-    const bucket = sbBucket.value.trim() || 'default'
-    path = `/s3/${encodeURIComponent(bucket)}`
-    method = 'GET'
-    if (sbPrefix.value.trim()) {
-      queryParams = `?prefix=${encodeURIComponent(sbPrefix.value.trim())}`
-    }
+  } else if (selectedApi.value === 's3_list' || selectedApi.value === 's3_head') {
+    path = s3Request.value.path
+    method = s3Request.value.method
   }
 
-  // Constructing the curl command string
-  let curl = `curl -X ${method} "${cleanBase}${path}${queryParams}"`
-
-  // Add headers
-  for (const [key, val] of Object.entries(headers)) {
-    const escapedVal = val.replace(/'/g, "'\\''")
-    curl += ` \\\n  -H "${key}: ${escapedVal}"`
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'"
+  const args = [
+    'curl ' + (method === 'HEAD' ? '-I' : '-X ' + method) + ' ' + quote(cleanBase + path + queryParams)
+  ]
+  for (const [key, value] of Object.entries(headers)) {
+    args.push('-H ' + quote(key + ': ' + value))
   }
-
-  // Add body
-  if (isMultipart) {
-    for (const part of multipartParts) {
-      const escapedKey = part.key.replace(/'/g, "'\\''")
-      const escapedVal = part.value.replace(/'/g, "'\\''")
-      curl += ` \\\n  -F "${escapedKey}=${escapedVal}"`
-    }
-  } else if (bodyStr) {
-    const escapedBody = bodyStr.replace(/'/g, "'\\''")
-    curl += ` \\\n  -d '${escapedBody}'`
+  for (const part of multipartParts) {
+    args.push((part.isFile ? '-F ' : '--form-string ') + quote(part.key + '=' + part.value))
   }
+  if (!isMultipart && bodyStr) args.push('-d ' + quote(bodyStr))
 
-  return curl
+  return args.join(' ' + String.fromCharCode(92) + '\n  ')
 })
 
 async function runSandboxApi() {
   responseBody.value = '发送请求中，请稍后...'
+  extractionImages.value = []
   statusPillVisible.value = false
   apiLoading.value = true
 
@@ -479,6 +524,22 @@ async function runSandboxApi() {
     } else if (selectedApi.value === 'projects') {
       fetchUrl = '/api/v1/media/projects'
       options = { method: 'GET', headers }
+    } else if (selectedApi.value === 'stats') {
+      fetchUrl = '/api/v1/media/stats'
+      options = { method: 'GET', headers }
+    } else if (isExtraction.value) {
+      const request = extractionRequest.value
+      if (request.error) {
+        responseBody.value = request.error
+        showToast(request.error, 'error')
+        return
+      }
+      fetchUrl = request.path
+      options = {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(request.body)
+      }
     } else if (selectedApi.value === 'usages') {
       fetchUrl = '/api/v1/media/usages'
       options = { method: 'GET', headers }
@@ -535,7 +596,7 @@ async function runSandboxApi() {
       let fileToUpload = fileInput.files[0]
       const isJpgOrPng = fileToUpload.type === 'image/jpeg' || fileToUpload.type === 'image/png'
 
-      if (isJpgOrPng && sbAutoWebp.value) {
+      if (isJpgOrPng && sbAutoWebp.value && !sbNoResize.value) {
         showToast('正在本地优化压缩并转换为 WebP 格式...', 'success')
         try {
           const webpBlob = await convertImageToWebp(fileToUpload)
@@ -563,6 +624,7 @@ async function runSandboxApi() {
         file: fileToUpload,
         project,
         usage,
+        noResize: sbNoResize.value,
         onProgress: (info) => {
           const speedMB = info.speedBps > 0 ? ` • ${(info.speedBps / (1024 * 1024)).toFixed(1)} MB/s` : ''
           statusPillText.value = `${info.percent}%${speedMB}`
@@ -582,13 +644,22 @@ async function runSandboxApi() {
     } else if (selectedApi.value === 's3_buckets') {
       fetchUrl = '/s3'
       options = { method: 'GET', headers }
-    } else if (selectedApi.value === 's3_list') {
-      const bucket = sbBucket.value.trim() || 'default'
-      fetchUrl = `/s3/${encodeURIComponent(bucket)}`
-      if (sbPrefix.value.trim()) {
-        fetchUrl += `?prefix=${encodeURIComponent(sbPrefix.value.trim())}`
+    } else if (selectedApi.value === 's3_list' || selectedApi.value === 's3_head') {
+      if (selectedApi.value === 's3_head' && !sbS3Key.value.trim()) {
+        responseBody.value = '请输入 S3 对象键'
+        showToast(responseBody.value, 'error')
+        return
       }
-      options = { method: 'GET', headers }
+      if (selectedApi.value === 's3_list' && sbS3MaxKeys.value !== '') {
+        const limit = Number(sbS3MaxKeys.value)
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+          responseBody.value = 'max-keys 请输入 1–1000 的整数'
+          showToast(responseBody.value, 'error')
+          return
+        }
+      }
+      fetchUrl = s3Request.value.path
+      options = { method: s3Request.value.method, headers }
     }
 
     // Call fetch directly to get raw response and custom timing metrics
@@ -623,10 +694,30 @@ async function runSandboxApi() {
       return
     }
 
+    if (options.method === 'HEAD') {
+      const names = ['Content-Type', 'Content-Length', 'Last-Modified', 'ETag']
+      responseBody.value = names.flatMap(name => {
+        const value = response.headers.get(name)
+        return value === null ? [] : [`${name}: ${value}`]
+      }).join('\n') || `HTTP ${response.status}`
+      return
+    }
+
     const contentType = response.headers.get('Content-Type')
     if (contentType && contentType.indexOf('application/json') !== -1) {
       const jsonVal = await response.json()
-      responseBody.value = JSON.stringify(jsonVal, null, 2)
+      if (fetchUrl.startsWith('/api/v1/media/extract-') && response.ok) {
+        const items = jsonVal.clips ?? jsonVal.frames
+        extractionImages.value = Array.isArray(items) ? items.flatMap((item: { url?: string }, index: number) =>
+          typeof item?.url === 'string' && /^data:image\/(webp|jpeg);base64,/i.test(item.url)
+            ? [{ url: item.url, label: `结果 ${index + 1}` }]
+            : []
+        ) : []
+      }
+      const previewURLs = new Set(extractionImages.value.map(image => image.url))
+      responseBody.value = JSON.stringify(jsonVal, (key, value) => {
+        return key === 'url' && previewURLs.has(value) ? '[图片见下方预览]' : value
+      }, 2)
     } else {
       responseBody.value = await response.text()
     }
@@ -781,8 +872,14 @@ async function runS3Test(target: 'buckets' | 'objects') {
             </div>
             <div class="form-field">
               <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; color: rgba(255,255,255,0.8);">
-                <input type="checkbox" v-model="sbAutoWebp" style="accent-color: #00e5ff;" />
+                <input type="checkbox" v-model="sbAutoWebp" :disabled="sbNoResize" style="accent-color: #00e5ff;" />
                 <span>自动优化图片并转换为 WebP 格式</span>
+              </label>
+            </div>
+            <div class="form-field">
+              <label class="sandbox-check">
+                <input type="checkbox" v-model="sbNoResize" />
+                <span>保留原图，跳过封面缩放（no_resize）</span>
               </label>
             </div>
             <div class="form-field">
@@ -791,6 +888,56 @@ async function runS3Test(target: 'buckets' | 'objects') {
                 <input ref="fileInputRef" type="file" accept="image/*,video/*,audio/*,.pdf,.zip" @change="onFileChange" />
               </div>
             </div>
+          </div>
+
+          <div v-else-if="isExtraction">
+            <div class="form-field">
+              <label for="extract-source">视频来源</label>
+              <div class="input-wrapper">
+                <input id="extract-source" v-model="sbExtractSource" placeholder="媒体 ID 或本图床的视频链接" />
+              </div>
+            </div>
+            <template v-if="selectedApi === 'extract_clips'">
+              <div class="form-field">
+                <label for="extract-preset">WebP 预设（preset）</label>
+                <select id="extract-preset" v-model="sbExtractPreset" class="sandbox-param">
+                  <option value="lite">轻量（lite）</option>
+                  <option value="standard">标准（standard）</option>
+                  <option value="hd">高清（hd）</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="extract-clips">片段起止时间（秒）</label>
+                <textarea id="extract-clips" v-model="sbExtractClips" class="sandbox-param" rows="3"
+                  placeholder="每行一段，例如 0,2。留空由服务端选择。" />
+              </div>
+            </template>
+            <div v-else class="form-field">
+              <label for="extract-frames">抽帧时间点（秒）</label>
+              <div class="input-wrapper">
+                <input id="extract-frames" v-model="sbExtractTimestamps" placeholder="例如 0, 1.5, 3" />
+              </div>
+            </div>
+            <div class="form-field">
+              <label class="sandbox-check">
+                <input type="checkbox" v-model="sbExtractPreview" />
+                <span>仅预览（取消后会保存新媒体）</span>
+              </label>
+            </div>
+            <template v-if="!sbExtractPreview">
+              <div class="form-field">
+                <label for="extract-project">保存项目（选填）</label>
+                <div class="input-wrapper">
+                  <input id="extract-project" v-model="sbExtractProject" placeholder="留空沿用源项目" />
+                </div>
+              </div>
+              <div class="form-field">
+                <label for="extract-usage">保存用途（选填）</label>
+                <div class="input-wrapper">
+                  <input id="extract-usage" v-model="sbExtractUsage" placeholder="留空使用服务端默认值" />
+                </div>
+              </div>
+            </template>
           </div>
 
           <!-- POST /provider/worker/verify parameter -->
@@ -820,14 +967,26 @@ async function runS3Test(target: 'buckets' | 'objects') {
           </div>
 
           <!-- GET /s3/list parameter -->
-          <div v-else-if="selectedApi === 's3_list'">
+          <div v-else-if="selectedApi === 's3_list' || selectedApi === 's3_head'">
             <div class="form-field">
               <label>存储桶名称 (bucket)</label>
               <div class="input-wrapper">
                 <input v-model="sbBucket" type="text" placeholder="例如 default 或 media-assets" />
               </div>
             </div>
-            <div class="form-field">
+            <div v-if="selectedApi === 's3_list'" class="form-field">
+              <label for="s3-max-keys">返回条数上限（max-keys）</label>
+              <div class="input-wrapper">
+                <input id="s3-max-keys" v-model="sbS3MaxKeys" type="number" min="1" max="1000" placeholder="默认 1000" />
+              </div>
+            </div>
+            <div v-else class="form-field">
+              <label for="s3-key">对象键（key）</label>
+              <div class="input-wrapper">
+                <input id="s3-key" v-model="sbS3Key" placeholder="使用列举结果返回的 Key" />
+              </div>
+            </div>
+            <div v-if="selectedApi === 's3_list'" class="form-field">
               <label>对象前缀 (prefix)</label>
               <div class="input-wrapper">
                 <input v-model="sbPrefix" type="text" placeholder="例如 sheep/ 或 sheep/cover/" />
@@ -881,6 +1040,9 @@ async function runS3Test(target: 'buckets' | 'objects') {
         </div>
 
         <div class="console-output font-mono" id="sandboxOutput" style="background: #06090d; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 16px; min-height: 280px; max-height: 480px; overflow-y: auto; color: #7ee787;">{{ responseBody }}</div>
+        <div v-if="extractionImages.length" class="extraction-previews">
+          <img v-for="(image, index) in extractionImages" :key="index" :src="image.url" :alt="image.label" />
+        </div>
       </div>
     </div>
 
@@ -895,7 +1057,7 @@ async function runS3Test(target: 'buckets' | 'objects') {
               S3 兼容存储网关参考
             </h2>
             <p style="font-size: 13.5px; color: rgba(255,255,255,0.65); line-height: 1.6; max-width: 820px;">
-              Firefly Media Gateway 原生支持标准 Amazon S3 协议访问。底层媒体数据自动对接分布式存储（Telegram / Cloudflare R2）。支持标准的 AWS CLI、MinIO Client (mc)、Rclone、S3cmd 以及任意主流 S3 SDK。
+              使用 Path-Style 访问 <code>{{ s3Endpoint }}</code>。网关支持列举、单次 PUT 上传、HEAD 元数据、GET 下载和 DELETE 对象。
             </p>
           </div>
           
@@ -920,7 +1082,7 @@ async function runS3Test(target: 'buckets' | 'objects') {
           </div>
           <div class="s3-config-card">
             <div class="s3-config-label">访问密钥 (Access Key)</div>
-            <div class="s3-config-value font-mono">{{ gatewayToken || 'firefly' }}</div>
+            <div class="s3-config-value font-mono">&lt;MEDIA_GATEWAY_TOKEN&gt;</div>
           </div>
           <div class="s3-config-card">
             <div class="s3-config-label">安全密钥 (Secret Key)</div>
@@ -936,10 +1098,11 @@ async function runS3Test(target: 'buckets' | 'objects') {
         <div class="m3-alert" style="background: rgba(0, 229, 255, 0.05); border: 1px solid rgba(0, 229, 255, 0.2); border-radius: 8px; padding: 14px 18px; margin-top: 20px; display: flex; gap: 12px; align-items: flex-start;">
           <span class="material-symbols-rounded" style="color: #00e5ff; font-size: 20px; flex-shrink: 0; margin-top: 1px;">verified</span>
           <div style="font-size: 13px; color: rgba(255,255,255,0.75); line-height: 1.6;">
-            <strong>✨ 协议支持与路径自动解析：</strong><br />
-            • <strong>标准 S3 原生删除与下载：</strong> 支持直接使用 S3 Key (如 <code>s3://default/sheep/cover/avatar.jpg</code>) 执行 <code>aws s3 rm</code> 与 <code>aws s3 cp</code>，无需附加额外参数。<br />
-            • <strong>灵活的 Key 结构：</strong> 支持 3 段式 (<code>{project}/{usage}/{filename}</code>)、2 段式 (<code>{project}/{filename}</code>) 与 1 段式 (<code>{filename}</code>)，系统根据扩展名自动分派用途。<br />
-            • <strong>认证方式：</strong> 支持 AWS SigV4 签名、Authorization Bearer Token 以及 URL 参数 <code>?auth_token=...</code>。
+            • 上传可使用 <code>{project}/{usage}/{filename}</code>。下载、查询或删除已有对象时，优先使用 ListObjects 返回的 Key。<br />
+            • 下载可能返回 <code>307</code> 重定向。桶名是兼容入口，网关目前通过项目和用途前缀筛选对象。<br />
+            • 请使用单次 PutObject。新版视频抽片、抽帧和上传时的 <code>no_resize</code> 选项通过 REST API 调用。<br />
+            • SDK 的 Access Key 填写网关令牌。网关识别签名请求里的 Access Key，签名校验和 AWS 的完整权限模型尚未实现。
+            <br />• 含私有媒体的部署应限制 S3 入口的访问范围。S3 读取未应用 REST 的私有媒体规则。
           </div>
         </div>
       </div>
@@ -977,6 +1140,36 @@ async function runS3Test(target: 'buckets' | 'objects') {
 </template>
 
 <style scoped>
+.sandbox-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.sandbox-param {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  background: #10151d;
+  color: inherit;
+  font: inherit;
+}
+
+.extraction-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.extraction-previews img {
+  max-width: min(100%, 240px);
+  max-height: 240px;
+  object-fit: contain;
+}
+
 .mode-tabs-bar {
   display: flex;
   gap: 10px;
