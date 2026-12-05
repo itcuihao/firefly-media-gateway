@@ -1,10 +1,10 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -26,6 +26,9 @@ const (
 	maxExtractFrames   = 12
 	minClipDurationSec = 0.5
 	maxClipDurationSec = 8.0
+	extractTimeout     = 85 * time.Second
+	maxExtractBytes    = 5 * 1024 * 1024
+	maxPreviewBytes    = 12 * 1024 * 1024
 )
 
 type extractClipSpec struct {
@@ -193,19 +196,41 @@ func (s *Server) localLoopbackBaseURL() string {
 	return "http://" + addr
 }
 
-// prepareVideoInput resolves a local SSD path (single-file videos) or a loopback Range stream URL
-// (chunked videos >15MB) so ffmpeg only pulls needed chunks and never touches arbitrary external URLs.
-func (s *Server) prepareVideoInput(ctx context.Context, mediaID string, streamInfo media.StreamInfo) (inputArg string, ffmpegHeaders string, err error) {
-	if !streamInfo.IsChunked && s.diskCache != nil {
-		fileKey := fmt.Sprintf("%s.bin", mediaID)
-		localPath, cacheErr := s.diskCache.GetOrFetchFile(ctx, fileKey, streamInfo.TotalBytes, streamInfo.StreamURL, streamInfo.Headers)
-		if cacheErr == nil && localPath != "" {
-			return localPath, "", nil
+// videoInput uses an already cached file or the gateway's own Range endpoint.
+func (s *Server) videoInput(r *http.Request, asset media.Asset) (string, string) {
+	if !asset.IsChunked && s.diskCache != nil {
+		fileKey := fmt.Sprintf("%s.bin", asset.ID)
+		if localPath, ok := s.diskCache.HasFile(fileKey, asset.SizeBytes); ok {
+			return localPath, ""
 		}
 	}
-	loopbackURL := fmt.Sprintf("%s/api/v1/media/%s/stream", s.localLoopbackBaseURL(), url.PathEscape(mediaID))
-	hdrs := fmt.Sprintf("Authorization: Bearer %s\r\n", s.authToken)
-	return loopbackURL, hdrs, nil
+	loopbackURL := fmt.Sprintf("%s/api/v1/media/%s/stream", s.localLoopbackBaseURL(), url.PathEscape(asset.ID))
+	headers := fmt.Sprintf("Authorization: Bearer %s\r\n", s.authToken)
+	for _, name := range []string{"X-Worker-Base-URL", "X-Worker-Auth-Token", "X-Storage-Mode"} {
+		if value := r.Header.Get(name); value != "" {
+			headers += name + ": " + value + "\r\n"
+		}
+	}
+	return loopbackURL, headers
+}
+
+func ffmpegInputOptions(headers string) []string {
+	protocols := "file"
+	if headers != "" {
+		protocols = "http,tcp"
+	}
+	options := []string{
+		"-max_alloc", "134217728", "-max_pixels", "12000000", "-threads", "1",
+		"-protocol_whitelist", protocols, "-format_whitelist", "mov,matroska,webm",
+	}
+	if headers != "" {
+		options = append(options, "-headers", headers)
+	}
+	return options
+}
+
+func extractScale(maxWidth int) string {
+	return fmt.Sprintf("scale=w='min(%d,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos", maxWidth)
 }
 
 func (s *Server) acquireFFmpegSlot(ctx context.Context) error {
@@ -234,10 +259,7 @@ func probeVideoDuration(ctx context.Context, inputArg, ffmpegHeaders string) (fl
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	args := []string{"-v", "error"}
-	if ffmpegHeaders != "" {
-		args = append(args, "-headers", ffmpegHeaders)
-	}
+	args := append([]string{"-v", "error"}, ffmpegInputOptions(ffmpegHeaders)...)
 	args = append(args,
 		"-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1",
@@ -247,6 +269,9 @@ func probeVideoDuration(ctx context.Context, inputArg, ffmpegHeaders string) (fl
 	cmd := exec.CommandContext(probeCtx, "ffprobe", args...)
 	out, err := cmd.Output()
 	if err != nil {
+		if probeCtx.Err() != nil {
+			return 0, probeCtx.Err()
+		}
 		return 0, fmt.Errorf("ffprobe failed: %w", err)
 	}
 	dur, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
@@ -273,20 +298,31 @@ func defaultClipForDuration(duration float64) (extractClipSpec, error) {
 	return extractClipSpec{StartSec: roundSec(start), EndSec: roundSec(end)}, nil
 }
 
+func runMediaTool(ctx context.Context, name string, args ...string) error {
+	_, err := exec.CommandContext(ctx, name, args...).Output()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) != 0 {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+	}
+	return err
+}
+
 func runFFmpegExtractClip(ctx context.Context, inputArg, ffmpegHeaders string, startSec, durationSec float64, params clipEncodeParams, outPath string) error {
 	clipCtx, cancel := context.WithTimeout(ctx, ffmpegClipTimeout)
 	defer cancel()
 
-	vf := fmt.Sprintf("fps=%d,scale='min(%d,iw)':-2:flags=lanczos", params.FPS, params.Width)
-	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
-	if ffmpegHeaders != "" {
-		args = append(args, "-headers", ffmpegHeaders)
-	}
+	vf := fmt.Sprintf("fps=%d,%s", params.FPS, extractScale(params.Width))
+	inputOptions := append([]string{"-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"}, ffmpegInputOptions(ffmpegHeaders)...)
+	args := append([]string(nil), inputOptions...)
 	args = append(args,
 		"-ss", fmt.Sprintf("%.3f", startSec),
 		"-t", fmt.Sprintf("%.3f", durationSec),
 		"-i", inputArg,
 		"-an",
+		"-map", "0:V:0",
 		"-vf", vf,
 		"-c:v", "libwebp_anim",
 		"-lossless", "0",
@@ -294,78 +330,170 @@ func runFFmpegExtractClip(ctx context.Context, inputArg, ffmpegHeaders string, s
 		"-q:v", strconv.Itoa(params.Quality),
 		"-loop", "0",
 		"-vsync", "0",
+		"-threads", "1", "-fs", strconv.Itoa(maxExtractBytes),
 		outPath,
 	)
 
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(clipCtx, "ffmpeg", args...)
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err == nil {
-		return nil
-	} else {
-		errMsg := strings.TrimSpace(stderr.String())
-		if !strings.Contains(strings.ToLower(errMsg), "unknown encoder") {
-			return fmt.Errorf("ffmpeg libwebp_anim failed: %v (%s)", err, errMsg)
-		}
-		if _, lookErr := exec.LookPath("gif2webp"); lookErr != nil {
-			return fmt.Errorf("ffmpeg libwebp_anim unavailable and gif2webp not found: %v (%s)", err, errMsg)
-		}
-		gifPath := outPath + ".gif"
-		defer os.Remove(gifPath)
-
-		gifArgs := []string{"-y", "-hide_banner", "-loglevel", "error"}
-		if ffmpegHeaders != "" {
-			gifArgs = append(gifArgs, "-headers", ffmpegHeaders)
-		}
-		gifArgs = append(gifArgs,
-			"-ss", fmt.Sprintf("%.3f", startSec),
-			"-t", fmt.Sprintf("%.3f", durationSec),
-			"-i", inputArg,
-			"-an",
-			"-vf", vf,
-			gifPath,
-		)
-		var gifStderr bytes.Buffer
-		gifCmd := exec.CommandContext(clipCtx, "ffmpeg", gifArgs...)
-		gifCmd.Stderr = &gifStderr
-		if gifErr := gifCmd.Run(); gifErr != nil {
-			return fmt.Errorf("ffmpeg gif fallback failed: %v (%s)", gifErr, strings.TrimSpace(gifStderr.String()))
-		}
-		var webpStderr bytes.Buffer
-		g2w := exec.CommandContext(clipCtx, "gif2webp", "-lossy", "-q", strconv.Itoa(params.Quality), gifPath, "-o", outPath)
-		g2w.Stderr = &webpStderr
-		if g2wErr := g2w.Run(); g2wErr != nil {
-			return fmt.Errorf("gif2webp fallback failed: %v (%s)", g2wErr, strings.TrimSpace(webpStderr.String()))
-		}
+	err := runMediaTool(clipCtx, "ffmpeg", args...)
+	if err == nil {
 		return nil
 	}
+	if !strings.Contains(strings.ToLower(err.Error()), "unknown encoder") {
+		return fmt.Errorf("ffmpeg libwebp_anim failed: %w", err)
+	}
+	if _, lookErr := exec.LookPath("gif2webp"); lookErr != nil {
+		return fmt.Errorf("ffmpeg libwebp_anim unavailable and gif2webp not found: %w", err)
+	}
+	gifPath := outPath + ".gif"
+	defer os.Remove(gifPath)
+
+	gifArgs := append(inputOptions,
+		"-ss", fmt.Sprintf("%.3f", startSec),
+		"-t", fmt.Sprintf("%.3f", durationSec),
+		"-i", inputArg,
+		"-an",
+		"-map", "0:V:0",
+		"-vf", vf,
+		"-threads", "1", "-fs", strconv.Itoa(maxExtractBytes),
+		gifPath,
+	)
+	if err := runMediaTool(clipCtx, "ffmpeg", gifArgs...); err != nil {
+		return fmt.Errorf("ffmpeg gif fallback failed: %w", err)
+	}
+	if _, err := extractedSize(gifPath); err != nil {
+		return err
+	}
+	if err := runMediaTool(clipCtx, "gif2webp", "-lossy", "-q", strconv.Itoa(params.Quality), gifPath, "-o", outPath); err != nil {
+		return fmt.Errorf("gif2webp fallback failed: %w", err)
+	}
+	return nil
 }
 
 func runFFmpegExtractFrame(ctx context.Context, inputArg, ffmpegHeaders string, atSec float64, maxWidth int, outPath string) error {
 	frameCtx, cancel := context.WithTimeout(ctx, ffmpegClipTimeout)
 	defer cancel()
 
-	vf := fmt.Sprintf("scale='min(%d,iw)':-2:flags=lanczos", maxWidth)
-	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
-	if ffmpegHeaders != "" {
-		args = append(args, "-headers", ffmpegHeaders)
-	}
+	args := append([]string{"-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"}, ffmpegInputOptions(ffmpegHeaders)...)
 	args = append(args,
 		"-ss", fmt.Sprintf("%.3f", atSec),
 		"-i", inputArg,
+		"-map", "0:V:0",
 		"-frames:v", "1",
-		"-vf", vf,
+		"-vf", extractScale(maxWidth),
 		"-q:v", "4",
+		"-threads", "1", "-fs", strconv.Itoa(maxExtractBytes),
 		outPath,
 	)
 
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(frameCtx, "ffmpeg", args...)
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg extract frame failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
+	if err := runMediaTool(frameCtx, "ffmpeg", args...); err != nil {
+		return fmt.Errorf("ffmpeg extract frame failed: %w", err)
 	}
 	return nil
+}
+
+func (s *Server) extractDestination(asset media.Asset, project, usage, defaultUsage string) (string, string, error) {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		project = asset.Project
+	}
+	usage = strings.TrimSpace(usage)
+	if usage == "" {
+		usage = defaultUsage
+		if !s.isAssetPublic(asset) && s.isAssetPublic(media.Asset{Project: project, Usage: usage}) {
+			usage = asset.Usage
+		}
+	}
+	if !s.isAssetPublic(asset) && s.isAssetPublic(media.Asset{Project: project, Usage: usage}) {
+		return "", "", fmt.Errorf("private source media requires a private destination project or usage")
+	}
+	return project, usage, nil
+}
+
+func extractedSize(path string) (int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	if info.Size() <= 0 || info.Size() >= maxExtractBytes {
+		return 0, fmt.Errorf("extracted media has invalid size: %d bytes", info.Size())
+	}
+	return info.Size(), nil
+}
+
+func (s *Server) writeExtractFailure(w http.ResponseWriter, r *http.Request, status int, message string, err error) {
+	if r.Context().Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+		s.writeError(w, r, http.StatusGatewayTimeout, "media extraction timed out", err)
+		return
+	}
+	s.writeError(w, r, status, message, err)
+}
+
+// Publish only after the complete batch has been generated. If an upload fails,
+// compensate for earlier uploads using a bounded context independent of the caller.
+func (s *Server) uploadExtracted(ctx context.Context, paths []string, mediaID string, req media.UploadRequest) (urls []string, err error) {
+	ids := make([]string, 0, len(paths))
+	defer func() {
+		if err == nil || len(ids) == 0 {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		for _, id := range ids {
+			if _, deleteErr := s.svc.Delete(rollbackCtx, id, req.OverrideProvider); deleteErr != nil {
+				s.logger.Printf("[EXTRACT] failed to roll back asset %q: %v", id, deleteErr)
+			} else if s.diskCache != nil {
+				s.diskCache.DeleteMedia(id)
+			}
+		}
+	}()
+
+	urls = make([]string, 0, len(paths))
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		req.FileName = mediaID + "_" + filepath.Base(path)
+		req.Reader = file
+		asset, err := s.svc.Upload(ctx, req)
+		_ = file.Close()
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, asset.ID)
+		urls = append(urls, s.signAssetURL(asset).PublicURL)
+	}
+	return urls, ctx.Err()
+}
+
+func extractedPreviews(ctx context.Context, paths []string, mime string) ([]string, error) {
+	urls := make([]string, 0, len(paths))
+	var total int
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		total += len(data)
+		if total > maxPreviewBytes {
+			return nil, media.ErrFileTooLarge
+		}
+		urls = append(urls, "data:"+mime+";base64,"+base64.StdEncoding.EncodeToString(data))
+	}
+	return urls, nil
+}
+
+func (s *Server) extractedURLs(ctx context.Context, paths []string, mediaID string, preview bool, upload media.UploadRequest) ([]string, error) {
+	if preview {
+		return extractedPreviews(ctx, paths, upload.DeclaredContentType)
+	}
+	return s.uploadExtracted(ctx, paths, mediaID, upload)
 }
 
 func (s *Server) handleExtractClips(w http.ResponseWriter, r *http.Request) {
@@ -403,34 +531,40 @@ func (s *Server) handleExtractClips(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), extractTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
 	asset, err := s.svc.GetMeta(r.Context(), mediaID)
 	if err != nil {
-		s.writeDomainError(w, r, err)
+		s.writeExtractResultError(w, r, err)
 		return
 	}
 	if !strings.HasPrefix(strings.ToLower(asset.MIMEType), "video/") {
 		s.writeError(w, r, http.StatusBadRequest, fmt.Sprintf("source media %q is not a video (%s)", mediaID, asset.MIMEType), nil)
 		return
 	}
-
-	overrideProvider := s.resolveWorkerProvider(r)
-	streamInfo, err := s.svc.StreamAsset(r.Context(), mediaID, overrideProvider)
-	if err != nil {
-		s.writeDomainError(w, r, err)
+	if asset.Status != media.StatusActive {
+		s.writeDomainError(w, r, media.ErrNotFound)
 		return
 	}
 
-	inputArg, ffmpegHeaders, err := s.prepareVideoInput(r.Context(), mediaID, streamInfo)
-	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "failed to prepare video source", err)
+	project, usage, err := s.extractDestination(asset, req.Project, req.Usage, "scene")
+	if err != nil && !req.PreviewOnly {
+		s.writeError(w, r, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
+	if err := s.acquireFFmpegSlot(ctx); err != nil {
+		s.writeExtractFailure(w, r, http.StatusServiceUnavailable, "media extraction unavailable", err)
+		return
+	}
+	defer s.releaseFFmpegSlot()
+	inputArg, ffmpegHeaders := s.videoInput(r, asset)
 
 	clips := req.Clips
 	if len(clips) == 0 {
 		dur, probeErr := probeVideoDuration(r.Context(), inputArg, ffmpegHeaders)
 		if probeErr != nil {
-			s.writeError(w, r, http.StatusBadGateway, "failed to probe video duration for default clip", probeErr)
+			s.writeExtractFailure(w, r, http.StatusBadGateway, "failed to probe video duration for default clip", probeErr)
 			return
 		}
 		defClip, defErr := defaultClipForDuration(dur)
@@ -448,67 +582,44 @@ func (s *Server) handleExtractClips(w http.ResponseWriter, r *http.Request) {
 	}
 	defer os.RemoveAll(workDir)
 
-	project := strings.TrimSpace(req.Project)
-	if project == "" {
-		project = asset.Project
-	}
-	usage := strings.TrimSpace(req.Usage)
-	if usage == "" {
-		usage = "scene"
-	}
-
 	results := make([]extractedClipItem, 0, len(clips))
+	paths := make([]string, 0, len(clips))
 	for i, c := range clips {
-		if err := s.acquireFFmpegSlot(r.Context()); err != nil {
-			s.writeDomainError(w, r, err)
-			return
-		}
 		outPath := filepath.Join(workDir, fmt.Sprintf("clip_%d.webp", i))
 		dur := roundSec(c.EndSec - c.StartSec)
 		runErr := runFFmpegExtractClip(r.Context(), inputArg, ffmpegHeaders, c.StartSec, dur, params, outPath)
-		s.releaseFFmpegSlot()
 		if runErr != nil {
-			s.writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("extract clip %d failed", i), runErr)
+			s.writeExtractFailure(w, r, http.StatusInternalServerError, fmt.Sprintf("extract clip %d failed", i), runErr)
 			return
 		}
 
-		data, readErr := os.ReadFile(outPath)
-		if readErr != nil || len(data) == 0 {
+		size, readErr := extractedSize(outPath)
+		if readErr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("read extracted clip %d failed", i), readErr)
 			return
 		}
 
-		item := extractedClipItem{
+		paths = append(paths, outPath)
+		results = append(results, extractedClipItem{
 			StartSec:    roundSec(c.StartSec),
 			EndSec:      roundSec(c.EndSec),
 			DurationSec: dur,
-			SizeBytes:   int64(len(data)),
+			SizeBytes:   size,
 			Format:      "webp",
-		}
-
-		if req.PreviewOnly {
-			item.URL = "data:image/webp;base64," + base64.StdEncoding.EncodeToString(data)
-		} else {
-			uploaded, upErr := s.svc.Upload(r.Context(), media.UploadRequest{
-				Project:             project,
-				Usage:               usage,
-				FileName:            fmt.Sprintf("%s_clip_%d.webp", mediaID, i),
-				DeclaredContentType: "image/webp",
-				Reader:              bytes.NewReader(data),
-				IsMember:            req.Member,
-				SkipResize:          true,
-				OverrideProvider:    overrideProvider,
-			})
-			if upErr != nil {
-				s.writeDomainError(w, r, upErr)
-				return
-			}
-			item.URL = s.signAssetURL(uploaded).PublicURL
-		}
-
-		results = append(results, item)
+		})
 	}
 
+	urls, err := s.extractedURLs(ctx, paths, mediaID, req.PreviewOnly, media.UploadRequest{
+		Project: project, Usage: usage, IsMember: req.Member, SkipResize: true,
+		DeclaredContentType: "image/webp", OverrideProvider: s.resolveWorkerProvider(r),
+	})
+	if err != nil {
+		s.writeExtractResultError(w, r, err)
+		return
+	}
+	for i, mediaURL := range urls {
+		results[i].URL = mediaURL
+	}
 	writeJSON(w, http.StatusOK, extractClipsResponse{Clips: results})
 }
 
@@ -540,28 +651,34 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), extractTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
 	asset, err := s.svc.GetMeta(r.Context(), mediaID)
 	if err != nil {
-		s.writeDomainError(w, r, err)
+		s.writeExtractResultError(w, r, err)
 		return
 	}
 	if !strings.HasPrefix(strings.ToLower(asset.MIMEType), "video/") {
 		s.writeError(w, r, http.StatusBadRequest, fmt.Sprintf("source media %q is not a video (%s)", mediaID, asset.MIMEType), nil)
 		return
 	}
-
-	overrideProvider := s.resolveWorkerProvider(r)
-	streamInfo, err := s.svc.StreamAsset(r.Context(), mediaID, overrideProvider)
-	if err != nil {
-		s.writeDomainError(w, r, err)
+	if asset.Status != media.StatusActive {
+		s.writeDomainError(w, r, media.ErrNotFound)
 		return
 	}
 
-	inputArg, ffmpegHeaders, err := s.prepareVideoInput(r.Context(), mediaID, streamInfo)
-	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "failed to prepare video source", err)
+	project, usage, err := s.extractDestination(asset, req.Project, req.Usage, "cover")
+	if err != nil && !req.PreviewOnly {
+		s.writeError(w, r, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
+	if err := s.acquireFFmpegSlot(ctx); err != nil {
+		s.writeExtractFailure(w, r, http.StatusServiceUnavailable, "media extraction unavailable", err)
+		return
+	}
+	defer s.releaseFFmpegSlot()
+	inputArg, ffmpegHeaders := s.videoInput(r, asset)
 
 	workDir, err := os.MkdirTemp("", "ff-frames-*")
 	if err != nil {
@@ -575,63 +692,48 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 		maxWidth = 480
 	}
 
-	project := strings.TrimSpace(req.Project)
-	if project == "" {
-		project = asset.Project
-	}
-	usage := strings.TrimSpace(req.Usage)
-	if usage == "" {
-		usage = "cover"
-	}
-
 	results := make([]extractedFrameItem, 0, len(req.Timestamps))
+	paths := make([]string, 0, len(req.Timestamps))
 	for i, ts := range req.Timestamps {
-		if err := s.acquireFFmpegSlot(r.Context()); err != nil {
-			s.writeDomainError(w, r, err)
-			return
-		}
 		outPath := filepath.Join(workDir, fmt.Sprintf("frame_%d.jpg", i))
 		runErr := runFFmpegExtractFrame(r.Context(), inputArg, ffmpegHeaders, ts, maxWidth, outPath)
-		s.releaseFFmpegSlot()
 		if runErr != nil {
-			s.writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("extract frame %d failed", i), runErr)
+			s.writeExtractFailure(w, r, http.StatusInternalServerError, fmt.Sprintf("extract frame %d failed", i), runErr)
 			return
 		}
 
-		data, readErr := os.ReadFile(outPath)
-		if readErr != nil || len(data) == 0 {
+		size, readErr := extractedSize(outPath)
+		if readErr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, fmt.Sprintf("read extracted frame %d failed", i), readErr)
 			return
 		}
 
-		item := extractedFrameItem{
+		paths = append(paths, outPath)
+		results = append(results, extractedFrameItem{
 			AtSec:     roundSec(ts),
-			SizeBytes: int64(len(data)),
+			SizeBytes: size,
 			Format:    "jpeg",
-		}
-
-		if req.PreviewOnly {
-			item.URL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data)
-		} else {
-			uploaded, upErr := s.svc.Upload(r.Context(), media.UploadRequest{
-				Project:             project,
-				Usage:               usage,
-				FileName:            fmt.Sprintf("%s_frame_%d.jpg", mediaID, i),
-				DeclaredContentType: "image/jpeg",
-				Reader:              bytes.NewReader(data),
-				IsMember:            req.Member,
-				SkipResize:          true,
-				OverrideProvider:    overrideProvider,
-			})
-			if upErr != nil {
-				s.writeDomainError(w, r, upErr)
-				return
-			}
-			item.URL = s.signAssetURL(uploaded).PublicURL
-		}
-
-		results = append(results, item)
+		})
 	}
 
+	urls, err := s.extractedURLs(ctx, paths, mediaID, req.PreviewOnly, media.UploadRequest{
+		Project: project, Usage: usage, IsMember: req.Member, SkipResize: true,
+		DeclaredContentType: "image/jpeg", OverrideProvider: s.resolveWorkerProvider(r),
+	})
+	if err != nil {
+		s.writeExtractResultError(w, r, err)
+		return
+	}
+	for i, mediaURL := range urls {
+		results[i].URL = mediaURL
+	}
 	writeJSON(w, http.StatusOK, extractFramesResponse{Frames: results})
+}
+
+func (s *Server) writeExtractResultError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() == context.DeadlineExceeded {
+		s.writeExtractFailure(w, r, http.StatusGatewayTimeout, "media extraction timed out", err)
+		return
+	}
+	s.writeDomainError(w, r, err)
 }

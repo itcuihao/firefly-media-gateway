@@ -330,7 +330,7 @@ resp, _ := client.GetObject(context.TODO(), &s3.GetObjectInput{
 
 ### 生产部署（CI/CD）
 
-GitHub Actions 在发版时通过 SSH 检出通过测试的提交，构建镜像并用生产 Compose 更新容器。容器通过本机健康检查后，部署脚本使用实际发布端口渲染 Firefly 的 NGINX 站点配置，验证通过后平滑重载。有本地追踪文件改动时，发布会停止并保留这些改动。
+GitHub Actions 在发版时通过 SSH 检出通过测试的提交，构建镜像，并在该镜像内验证 FFmpeg 和 ffprobe，再用生产 Compose 更新容器。有本地追踪文件改动时，发布会停止并保留这些改动。
 
 #### 1. 服务器准备
 
@@ -356,7 +356,9 @@ PUBLIC_BASE_URL=https://your-domain.com
 
 生产 Compose 默认监听宿主机 `127.0.0.1:9090`，持久化 `/app/data` 并把应用磁盘缓存额度设为 3 GiB。可在 `.env` 中设置 `HOST_PORT` 和 `CACHE_MAX_GB`。如有其他机器需要直接访问容器端口，可显式设置 `HOST_BIND_IP=0.0.0.0` 并控制网络访问。应用设置了 `CACHE_MAX_BYTES` 时，该值优先于 `CACHE_MAX_GB`。
 
-在 `jkt1`，`deploy/nginx/firefly-media.conf.template` 管理现有的 `/etc/nginx/conf.d/firefly-media.conf`，沿用两个域名已有的 Certbot 证书。部署账户需要能写该文件所在目录并重载 NGINX。只有已有该站点文件的主机才进入同步流程。内容一致时跳过重载，配置检查或重载失败时恢复原文件并报告发布失败。容器版本的回退通过重新部署此前版本完成。
+在 `jkt1`，`deploy/nginx/firefly-media.conf.template` 管理现有的 `/etc/nginx/conf.d/firefly-media.conf`，沿用两个域名已有的 Certbot 证书。部署账户需要能写该目录并重载 NGINX，宿主机需要 `python3` 解析健康检查响应。新容器就绪后，部署脚本验证本机端口和两个 NGINX HTTPS 入口都返回本次提交号。站点内容一致时跳过重载，有变动时先通过 `nginx -t` 再重载。
+
+启动或健康检查失败时，脚本尝试恢复上一个运行镜像和发布端口。站点校验、重载或 HTTPS 探测失败时，脚本也会恢复原 NGINX 配置。当前仍是单容器切换，发布和回滚期间可能有短暂中断。回滚范围是应用镜像、端口和站点配置，数据卷和数据库由应用继续使用。
 
 在有上游分支的服务器检出中，也可以通过 `bash scripts/update.sh` 快进更新并执行同一部署流程。GitHub Actions 检出的分离 HEAD 通过再次运行工作流发布。
 

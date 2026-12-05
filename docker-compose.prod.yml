@@ -1,6 +1,6 @@
 services:
   media-gateway:
-    image: firefly-media-gateway:latest
+    image: "${FIREFLY_IMAGE:-firefly-media-gateway:latest}"
     container_name: firefly-media-gateway
     env_file:
       - .env

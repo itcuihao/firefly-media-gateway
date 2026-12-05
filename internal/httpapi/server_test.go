@@ -141,6 +141,9 @@ func TestDynamicWebPConversion(t *testing.T) {
 	if ct := rrCold.Header().Get("Content-Type"); ct != "image/png" {
 		t.Errorf("expected original image/png on cold miss for minimal TTFB, got %q", ct)
 	}
+	if cc := rrCold.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("expected cold fallback to bypass cache, got %q", cc)
+	}
 
 	// Wait for background WebP generation into data/cache/webp/
 	cacheFile := filepath.Join(cacheDir, "webp", "test-img.webp")
@@ -182,6 +185,15 @@ func TestDynamicWebPConversion(t *testing.T) {
 	etag := resp.Header.Get("ETag")
 	if etag == "" {
 		t.Errorf("expected ETag header to be set, got empty")
+	}
+
+	reqHead := httptest.NewRequest("HEAD", "/api/v1/media/test-img", nil)
+	reqHead.Header.Set("Accept", "image/webp")
+	reqHead.SetPathValue("mediaId", "test-img")
+	rrHead := httptest.NewRecorder()
+	srv.serveMediaBinary(rrHead, reqHead)
+	if got := rrHead.Header().Get("Content-Type"); got != "image/webp" {
+		t.Errorf("expected HEAD to describe the negotiated WebP, got %q", got)
 	}
 
 	// Test Case 1b: If-None-Match 304 Not Modified

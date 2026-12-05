@@ -242,13 +242,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	skipResize := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("no_resize")), "true") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("raw")), "true")
 
-	// Instant deduplication fast-path via X-Content-SHA256 header before reading multipart body.
-	// Skip for usage=cover (unless no_resize=true) so resized cover hashes do not collide with raw originals.
-	if shaHeader := strings.TrimSpace(r.Header.Get("X-Content-SHA256")); len(shaHeader) == 64 && (usage != "cover" || skipResize) {
-		if asset, hit, err := s.svc.TryDedupBySHA256(r.Context(), shaHeader, project, usage); err != nil {
+	// Preserve the bodyless deduplication probe. Multipart uploads deduplicate after parsing their options.
+	if sha := strings.TrimSpace(r.Header.Get("X-Content-SHA256")); len(sha) == 64 &&
+		r.ContentLength == 0 && (usage != "cover" || skipResize) {
+		asset, hit, err := s.svc.TryDedupBySHA256(r.Context(), sha, project, usage)
+		if err != nil {
 			s.writeDomainError(w, r, err)
 			return
-		} else if hit {
+		}
+		if hit {
 			writeJSON(w, http.StatusCreated, s.signAssetURL(asset))
 			return
 		}
@@ -312,36 +314,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = part.Close()
 		case "file":
-			fileName = part.FileName()
-			declaredContentType = part.Header.Get("Content-Type")
-
-			// Fast path: if project & usage were already parsed before the file part,
-			// stream `part` directly into Service.Upload without an extra temporary file.
-			if project != "" && usage != "" {
-				asset, upErr := s.svc.Upload(r.Context(), media.UploadRequest{
-					Project:             project,
-					Usage:               usage,
-					FileName:            fileName,
-					DeclaredContentType: declaredContentType,
-					Reader:              part,
-					IsMember:            isMember,
-					SkipResize:          skipResize,
-					OverrideProvider:    overrideProvider,
-				})
-				_ = part.Close()
-				if upErr != nil {
-					if strings.Contains(strings.ToLower(upErr.Error()), "request body too large") {
-						s.writeError(w, r, http.StatusRequestEntityTooLarge, "file too large", upErr)
-						return
-					}
-					s.writeDomainError(w, r, upErr)
-					return
-				}
-				writeJSON(w, http.StatusCreated, s.signAssetURL(asset))
+			if prepared != nil {
+				s.writeError(w, r, http.StatusBadRequest, "only one file is allowed", nil)
 				return
 			}
-
-			// Single-pass prepare: buffer once with SHA-256 & header sniff so Service.Upload reuses the same temp file
+			fileName = part.FileName()
+			declaredContentType = part.Header.Get("Content-Type")
+			// Spool once and finish reading multipart options before deciding how to upload.
 			var prepErr error
 			prepared, prepErr = media.PrepareUpload(part)
 			_ = part.Close()
@@ -565,6 +544,7 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	if wantsWebP {
 		webpPath, hasWebP = s.existingWebPPath(mediaID)
 	}
+	pendingWebP := wantsWebP && !hasWebP && !s.skipsWebP(mediaID)
 	if compressibleImg {
 		w.Header().Add("Vary", "Accept")
 	}
@@ -576,6 +556,13 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 
 	// HEAD fast-path: return metadata headers without downloading payload
 	if r.Method == http.MethodHead {
+		if hasWebP {
+			s.serveCachedWebPFile(w, r, mediaID, webpPath, cacheControl)
+			return
+		}
+		if pendingWebP {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		if streamInfo.TotalBytes > 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(streamInfo.TotalBytes, 10))
 		}
@@ -587,7 +574,7 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If-None-Match 304 handling (only for non-Range requests)
-	if r.Header.Get("Range") == "" {
+	if !pendingWebP && r.Header.Get("Range") == "" {
 		if match := r.Header.Get("If-None-Match"); match != "" {
 			if hasWebP {
 				if strings.Contains(match, webpETag) || match == "*" {
@@ -620,6 +607,10 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			s.warmWebPCacheAsync(mediaID, streamInfo)
+		}
+		if pendingWebP && !s.skipsWebP(mediaID) {
+			cacheControl = "no-store"
+			w.Header().Set("Cache-Control", cacheControl)
 		}
 	}
 
@@ -664,6 +655,12 @@ func (s *Server) existingWebPPath(mediaID string) (string, bool) {
 		return legacyPath, true
 	}
 	return "", false
+}
+
+func (s *Server) skipsWebP(mediaID string) bool {
+	_, _, skipPath, _ := s.webpPaths(mediaID)
+	_, err := os.Stat(skipPath)
+	return err == nil
 }
 
 func (s *Server) serveCachedWebPFile(w http.ResponseWriter, r *http.Request, mediaID, cachePath, cacheControl string) {

@@ -4,6 +4,8 @@ set -euo pipefail
 template=$1
 site=$2
 port=$3
+version=$4
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 if [[ ! -e "$site" && ! -L "$site" ]]; then
     echo "No existing Firefly NGINX site at $site. Skipping host configuration."
@@ -21,6 +23,23 @@ for domain in firefly.haocit.com firefly.petyu.top; do
         exit 1
     fi
 done
+
+check_vhosts() {
+    local domain attempt
+    for domain in firefly.haocit.com firefly.petyu.top; do
+        for ((attempt = 1; attempt <= 4; attempt++)); do
+            if bash "$script_dir/check-backend.sh" "$version" --resolve "$domain:443:127.0.0.1" \
+                "https://$domain/api/v1/health"; then
+                break
+            fi
+            if (( attempt == 4 )); then
+                echo "NGINX did not serve Firefly commit $version at $domain." >&2
+                return 1
+            fi
+            sleep 1
+        done
+    done
+}
 
 workdir=$(mktemp -d "$(dirname "$site")/.firefly-sync.XXXXXX")
 previous="$workdir/previous"
@@ -53,6 +72,7 @@ cp -p "$site" "$previous"
 cp -p "$site" "$candidate"
 sed "s/__HOST_PORT__/$port/g" "$template" > "$candidate"
 if cmp -s "$site" "$candidate"; then
+    check_vhosts
     echo "Firefly NGINX configuration is already current."
     exit 0
 fi
@@ -62,4 +82,5 @@ mv -f "$candidate" "$site"
 nginx -t
 reload_attempted=true
 systemctl reload nginx
+check_vhosts
 echo "Firefly NGINX configuration reloaded for upstream port $port."
