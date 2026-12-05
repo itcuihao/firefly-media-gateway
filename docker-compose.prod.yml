@@ -4,8 +4,10 @@ services:
     container_name: firefly-media-gateway
     env_file:
       - .env
+    environment:
+      CACHE_MAX_GB: "${CACHE_MAX_GB:-3}"
     ports:
-      - "${HOST_PORT:-9090}:8080"
+      - "${HOST_BIND_IP:-127.0.0.1}:${HOST_PORT:-9090}:8080"
     volumes:
       - mg-data:/app/data
       - mg-data:/data
