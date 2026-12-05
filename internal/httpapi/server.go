@@ -76,7 +76,7 @@ func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, w
 	}
 	dc, _ := NewDiskCache(cacheDir, cacheMaxBytes, logger)
 
-	return &Server{
+	srv := &Server{
 		svc:              svc,
 		authToken:        authToken,
 		telegramBotToken: telegramBotToken,
@@ -90,11 +90,36 @@ func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, w
 		logger:           logger,
 		diskCache:        dc,
 	}
+	if svc != nil {
+		svc.SetOnSingleUpload(srv.WarmUploadedAsset)
+	}
+	return srv
 }
 
 // SetDiskCache overrides the server's disk cache (useful for testing or custom configuration).
 func (s *Server) SetDiskCache(dc *DiskCache) {
 	s.diskCache = dc
+}
+
+// WarmUploadedAsset caches a newly uploaded single file on local SSD and asynchronously
+// pre-generates its WebP variant so the first visitor hits local cache with zero origin round-trip.
+func (s *Server) WarmUploadedAsset(asset media.Asset, file *os.File) {
+	if s.diskCache == nil || file == nil || asset.ID == "" {
+		return
+	}
+	fileKey := fmt.Sprintf("%s.bin", asset.ID)
+	cachedPath, err := s.diskCache.PutFile(fileKey, file)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Printf("[CACHE] warm upload failed for %q: %v", asset.ID, err)
+		}
+		return
+	}
+	if isCompressibleImage(asset.MIMEType) {
+		go func(id, origPath string) {
+			_, _ = s.convertAndSaveWebP(id, media.StreamInfo{}, origPath)
+		}(asset.ID, cachedPath)
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -478,19 +503,35 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		cacheControl = "private, no-cache"
 	}
 	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("X-Accel-Buffering", "no")
+	// Only disable proxy buffering for private assets, chunked media, /stream routes, or Range seeks.
+	// Emitting X-Accel-Buffering: no on public static image responses would prevent downstream Nginx proxy_cache from caching them.
+	isStreamRoute := strings.HasSuffix(r.URL.Path, "/stream")
+	isRangeReq := strings.TrimSpace(r.Header.Get("Range")) != ""
+	if !isPublic || streamInfo.IsChunked || isStreamRoute || isRangeReq {
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
 
 	// Calculate immutable ETag for caching
 	etag := fmt.Sprintf("%q", asset.ID)
 	if asset.SHA256 != nil && *asset.SHA256 != "" {
 		etag = fmt.Sprintf("%q", *asset.SHA256)
 	}
+	webpETag := fmt.Sprintf("%q", "webp-"+mediaID)
 
 	compressibleImg := disposition == "inline" && !streamInfo.IsChunked && isCompressibleImage(asset.MIMEType) && r.URL.Query().Get("raw") != "true"
+	wantsWebP := compressibleImg && clientAcceptsWebP(r)
+	webpPath, hasWebP := "", false
+	if wantsWebP {
+		webpPath, hasWebP = s.existingWebPPath(mediaID)
+	}
 	if compressibleImg {
 		w.Header().Add("Vary", "Accept")
 	}
-	w.Header().Set("ETag", etag)
+	if hasWebP {
+		w.Header().Set("ETag", webpETag)
+	} else {
+		w.Header().Set("ETag", etag)
+	}
 
 	// HEAD fast-path: return metadata headers without downloading payload
 	if r.Method == http.MethodHead {
@@ -507,7 +548,13 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	// If-None-Match 304 handling (only for non-Range requests)
 	if r.Header.Get("Range") == "" {
 		if match := r.Header.Get("If-None-Match"); match != "" {
-			if strings.Contains(match, etag) || match == "*" {
+			if hasWebP {
+				if strings.Contains(match, webpETag) || match == "*" {
+					w.Header().Set("Content-Type", "image/webp")
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			} else if strings.Contains(match, etag) || match == "*" {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
@@ -519,9 +566,19 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if disposition == "inline" && isCompressibleImage(asset.MIMEType) && r.URL.Query().Get("raw") != "true" && clientAcceptsWebP(r) {
-		if s.tryServeWebPCache(w, r, mediaID, streamInfo, cacheControl) {
+	if wantsWebP {
+		if hasWebP {
+			s.serveCachedWebPFile(w, r, mediaID, webpPath, cacheControl)
 			return
+		}
+		// Explicit ?format=webp converts synchronously; automatic Accept negotiation converts asynchronously
+		// in the background so cold-start requests return the original image with minimal TTFB.
+		if r.URL.Query().Get("format") == "webp" {
+			if s.tryServeWebPCache(w, r, mediaID, streamInfo, cacheControl) {
+				return
+			}
+		} else {
+			s.warmWebPCacheAsync(mediaID, streamInfo)
 		}
 	}
 
@@ -541,37 +598,102 @@ func isCompressibleImage(mime string) bool {
 	return m == "image/jpeg" || m == "image/png" || m == "image/jpg"
 }
 
-func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, mediaID string, streamInfo media.StreamInfo, cacheControl string) bool {
-	cacheDir := "data/cache"
+func (s *Server) webpPaths(mediaID string) (webpDir, cachePath, skipPath, legacyPath string) {
+	rootDir := "data/cache"
 	if s.diskCache != nil {
-		cacheDir = s.diskCache.Dir()
+		rootDir = s.diskCache.Dir()
 	}
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		s.logger.Printf("[WEBP] failed to create cache directory: %v", err)
-		return false
-	}
+	webpDir = filepath.Join(rootDir, "webp")
+	cachePath = filepath.Join(webpDir, mediaID+".webp")
+	skipPath = cachePath + ".skip"
+	legacyPath = filepath.Join(rootDir, mediaID+".webp")
+	return webpDir, cachePath, skipPath, legacyPath
+}
 
-	cachePath := filepath.Join(cacheDir, mediaID+".webp")
-	skipPath := cachePath + ".skip"
-
-	// Skip WebP conversion if previous check determined the original file is smaller
+func (s *Server) existingWebPPath(mediaID string) (string, bool) {
+	_, cachePath, skipPath, legacyPath := s.webpPaths(mediaID)
 	if _, err := os.Stat(skipPath); err == nil {
-		return false
+		return "", false
 	}
-
-	// If cache already exists, serve immediately
 	if _, err := os.Stat(cachePath); err == nil {
-		s.logger.Printf("[WEBP] serving cached WebP for %q", mediaID)
-		_ = os.Chtimes(cachePath, time.Now(), time.Now())
-		w.Header().Set("Content-Type", "image/webp")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mediaID+".webp"))
-		w.Header().Set("Cache-Control", cacheControl)
-		w.Header().Set("ETag", fmt.Sprintf("%q", "webp-"+mediaID))
-		http.ServeFile(w, r, cachePath)
+		return cachePath, true
+	}
+	// Backward compatibility with previously cached root-level .webp files
+	if _, err := os.Stat(legacyPath); err == nil {
+		return legacyPath, true
+	}
+	return "", false
+}
+
+func (s *Server) serveCachedWebPFile(w http.ResponseWriter, r *http.Request, mediaID, cachePath, cacheControl string) {
+	s.logger.Printf("[WEBP] serving cached WebP for %q", mediaID)
+	_ = os.Chtimes(cachePath, time.Now(), time.Now())
+	w.Header().Set("Content-Type", "image/webp")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mediaID+".webp"))
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("ETag", fmt.Sprintf("%q", "webp-"+mediaID))
+	http.ServeFile(w, r, cachePath)
+}
+
+func (s *Server) warmWebPCacheAsync(mediaID string, streamInfo media.StreamInfo) {
+	_, cachePath, skipPath, legacyPath := s.webpPaths(mediaID)
+	if _, err := os.Stat(skipPath); err == nil {
+		return
+	}
+	if _, err := os.Stat(cachePath); err == nil {
+		return
+	}
+	if _, err := os.Stat(legacyPath); err == nil {
+		return
+	}
+	go func() {
+		_, _ = s.convertAndSaveWebP(mediaID, streamInfo, "")
+	}()
+}
+
+func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, mediaID string, streamInfo media.StreamInfo, cacheControl string) bool {
+	if existing, ok := s.existingWebPPath(mediaID); ok {
+		s.serveCachedWebPFile(w, r, mediaID, existing, cacheControl)
 		return true
 	}
 
-	// Use singleflight to coalesce concurrent cache misses for the same mediaID
+	cachePath, err := s.convertAndSaveWebP(mediaID, streamInfo, "")
+	if err != nil {
+		s.logger.Printf("[WEBP] conversion failed for %q: %v", mediaID, err)
+		return false
+	}
+	if cachePath == "" {
+		return false
+	}
+
+	if _, err := os.Stat(cachePath); err == nil {
+		s.serveCachedWebPFile(w, r, mediaID, cachePath, cacheControl)
+		return true
+	}
+
+	return false
+}
+
+func (s *Server) convertAndSaveWebP(mediaID string, streamInfo media.StreamInfo, localOrigPath string) (string, error) {
+	webpDir, cachePath, skipPath, legacyPath := s.webpPaths(mediaID)
+	if err := os.MkdirAll(webpDir, 0755); err != nil {
+		return "", fmt.Errorf("create webp cache directory: %w", err)
+	}
+
+	// Skip WebP conversion if previous check determined the original file is smaller
+	if _, err := os.Stat(skipPath); err == nil {
+		return "", nil
+	}
+	if _, err := os.Stat(cachePath); err == nil {
+		_ = os.Chtimes(cachePath, time.Now(), time.Now())
+		return cachePath, nil
+	}
+	if _, err := os.Stat(legacyPath); err == nil {
+		_ = os.Chtimes(legacyPath, time.Now(), time.Now())
+		return legacyPath, nil
+	}
+
+	// Use singleflight to coalesce concurrent conversions for the same mediaID
 	sfRes, sfErr, _ := s.sf.Do("webp:"+mediaID, func() (any, error) {
 		// Double-check inside singleflight lock
 		if _, err := os.Stat(skipPath); err == nil {
@@ -582,31 +704,53 @@ func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, media
 			return cachePath, nil
 		}
 
-		s.logger.Printf("[WEBP] cache miss for %q, downloading and converting...", mediaID)
-
-		// Download original image using detached context to avoid cancellation if one caller drops
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, streamInfo.StreamURL, nil)
-		if err != nil {
-			return nil, fmt.Errorf("build download request: %w", err)
-		}
-		for k, v := range streamInfo.Headers {
-			req.Header.Set(k, v)
+		// Prefer local cached original file to avoid redundant upstream round-trip
+		srcPath := localOrigPath
+		if srcPath == "" && s.diskCache != nil {
+			if p, ok := s.diskCache.HasFile(fmt.Sprintf("%s.bin", mediaID), streamInfo.TotalBytes); ok {
+				srcPath = p
+			}
 		}
 
-		client := &http.Client{Timeout: 60 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("download original image: %w", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("download status: %d", resp.StatusCode)
+		var origData []byte
+		var err error
+		if srcPath != "" {
+			origData, err = os.ReadFile(srcPath)
+			if err != nil {
+				origData = nil
+			}
 		}
 
-		origData, err := io.ReadAll(io.LimitReader(resp.Body, 25*1024*1024))
-		if err != nil {
-			return nil, fmt.Errorf("read original image: %w", err)
+		if len(origData) == 0 {
+			if streamInfo.StreamURL == "" {
+				return nil, fmt.Errorf("no local file or stream URL available")
+			}
+			s.logger.Printf("[WEBP] cache miss for %q, downloading and converting...", mediaID)
+
+			// Download original image using detached context to avoid cancellation if one caller drops
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, streamInfo.StreamURL, nil)
+			if err != nil {
+				return nil, fmt.Errorf("build download request: %w", err)
+			}
+			for k, v := range streamInfo.Headers {
+				req.Header.Set(k, v)
+			}
+
+			client := &http.Client{Transport: http.DefaultTransport, Timeout: 60 * time.Second}
+			resp, err := client.Do(req)
+			if err != nil {
+				return nil, fmt.Errorf("download original image: %w", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("download status: %d", resp.StatusCode)
+			}
+
+			origData, err = io.ReadAll(io.LimitReader(resp.Body, 25*1024*1024))
+			if err != nil {
+				return nil, fmt.Errorf("read original image: %w", err)
+			}
 		}
 
 		img, _, err := image.Decode(bytes.NewReader(origData))
@@ -627,7 +771,7 @@ func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, media
 			return "", nil
 		}
 
-		tmpFile, err := os.CreateTemp(cacheDir, "webp-tmp-*")
+		tmpFile, err := os.CreateTemp(webpDir, "webp-tmp-*")
 		if err != nil {
 			return nil, fmt.Errorf("create temp file: %w", err)
 		}
@@ -656,23 +800,10 @@ func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, media
 	})
 
 	if sfErr != nil {
-		s.logger.Printf("[WEBP] conversion failed for %q: %v", mediaID, sfErr)
-		return false
+		return "", sfErr
 	}
-	if sfPath, _ := sfRes.(string); sfPath == "" {
-		return false
-	}
-
-	if _, err := os.Stat(cachePath); err == nil {
-		w.Header().Set("Content-Type", "image/webp")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", mediaID+".webp"))
-		w.Header().Set("Cache-Control", cacheControl)
-		w.Header().Set("ETag", fmt.Sprintf("%q", "webp-"+mediaID))
-		http.ServeFile(w, r, cachePath)
-		return true
-	}
-
-	return false
+	sfPath, _ := sfRes.(string)
+	return sfPath, nil
 }
 
 func (s *Server) proxySingleMedia(w http.ResponseWriter, r *http.Request, streamInfo media.StreamInfo, mediaID string, cacheControl string) {
@@ -1050,6 +1181,9 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
+	}
+	if s.diskCache != nil {
+		s.diskCache.DeleteMedia(mediaID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

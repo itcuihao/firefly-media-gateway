@@ -132,6 +132,7 @@ type Service struct {
 	defaultProvider   string
 	publicBaseURL     string
 	uploadConcurrency int
+	onSingleUpload    func(asset Asset, file *os.File)
 
 	cacheMu     sync.RWMutex
 	accessCache map[string]cachedAccessEntry
@@ -160,6 +161,12 @@ func (s *Service) SetUploadConcurrency(c int) {
 	if c > 0 {
 		s.uploadConcurrency = c
 	}
+}
+
+// SetOnSingleUpload registers a hook invoked synchronously after a single-file upload succeeds,
+// while the local temporary file is still available on disk (useful for warming local SSD/WebP caches).
+func (s *Service) SetOnSingleUpload(fn func(asset Asset, file *os.File)) {
+	s.onSingleUpload = fn
 }
 
 func defaultUsageByMediaKind(kind string) string {
@@ -369,6 +376,12 @@ func (s *Service) uploadSingle(ctx context.Context, p provider.StorageProvider, 
 	})
 	if err != nil {
 		return Asset{}, fmt.Errorf("save media metadata failed: %w", err)
+	}
+
+	if s.onSingleUpload != nil && sizeBytes > 0 && sizeBytes <= 20*1024*1024 {
+		if _, seekErr := tmpFile.Seek(0, io.SeekStart); seekErr == nil {
+			s.onSingleUpload(asset, tmpFile)
+		}
 	}
 
 	return asset, nil

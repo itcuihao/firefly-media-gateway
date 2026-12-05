@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -157,5 +158,37 @@ func TestDiskCacheLRUEviction(t *testing.T) {
 	}
 	if _, err := os.Stat(f3); os.IsNotExist(err) {
 		t.Errorf("expected f3 to remain in cache, but it was deleted")
+	}
+}
+
+func TestDiskCachePutFileAndDeleteMedia(t *testing.T) {
+	tempDir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	dc, err := NewDiskCache(tempDir, 10*1024*1024, logger)
+	if err != nil {
+		t.Fatalf("failed to create disk cache: %v", err)
+	}
+
+	mediaID := "asset-del-1"
+	payload := "sample-image-bytes"
+	savedPath, err := dc.PutFile(mediaID+".bin", io.NopCloser(strings.NewReader(payload)))
+	if err != nil {
+		t.Fatalf("PutFile failed: %v", err)
+	}
+	if _, ok := dc.HasFile(mediaID+".bin", int64(len(payload))); !ok {
+		t.Fatalf("expected PutFile result to be present via HasFile")
+	}
+
+	webpPath := dc.WebPPath(mediaID)
+	chunkPath := filepath.Join(tempDir, "chunks", mediaID+"_0.bin")
+	_ = os.WriteFile(webpPath, []byte("webp-bytes"), 0644)
+	_ = os.WriteFile(chunkPath, []byte("chunk-bytes"), 0644)
+
+	dc.DeleteMedia(mediaID)
+
+	for _, p := range []string{savedPath, webpPath, chunkPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expected %q to be deleted by DeleteMedia, but it still exists", p)
+		}
 	}
 }

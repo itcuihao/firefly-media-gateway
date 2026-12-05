@@ -56,9 +56,78 @@ func (d *DiskCache) Dir() string {
 	return d.dir
 }
 
+// WebPDir returns the dedicated webp cache subdirectory.
+func (d *DiskCache) WebPDir() string {
+	return filepath.Join(d.dir, "webp")
+}
+
+// WebPPath returns the cached WebP file path for a mediaID.
+func (d *DiskCache) WebPPath(mediaID string) string {
+	return filepath.Join(d.WebPDir(), mediaID+".webp")
+}
+
 // MaxBytes returns the maximum configured cache size in bytes.
 func (d *DiskCache) MaxBytes() int64 {
 	return d.maxBytes
+}
+
+// PutFile atomically writes an uploaded or local file into the files cache directory.
+func (d *DiskCache) PutFile(fileKey string, src io.Reader) (string, error) {
+	fileDir := filepath.Join(d.dir, "files")
+	if err := os.MkdirAll(fileDir, 0755); err != nil {
+		return "", fmt.Errorf("create files cache directory: %w", err)
+	}
+	targetPath := filepath.Join(fileDir, fileKey)
+
+	tmpFile, err := os.CreateTemp(fileDir, "file-tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp cache file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	bufPtr := streamCopyBufPool.Get().(*[]byte)
+	_, err = io.CopyBuffer(tmpFile, src, *bufPtr)
+	streamCopyBufPool.Put(bufPtr)
+	if err != nil {
+		return "", fmt.Errorf("write cache file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", fmt.Errorf("close temp cache file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return "", fmt.Errorf("rename cache file: %w", err)
+	}
+
+	_ = os.Chtimes(targetPath, time.Now(), time.Now())
+	d.TriggerEviction()
+	return targetPath, nil
+}
+
+// DeleteMedia removes all cached files, chunks, and WebP variants associated with mediaID.
+func (d *DiskCache) DeleteMedia(mediaID string) {
+	if mediaID == "" {
+		return
+	}
+	paths := []string{
+		filepath.Join(d.dir, "files", mediaID+".bin"),
+		filepath.Join(d.WebPDir(), mediaID+".webp"),
+		filepath.Join(d.WebPDir(), mediaID+".webp.skip"),
+		// Also clean up any legacy root-level webp cache files
+		filepath.Join(d.dir, mediaID+".webp"),
+		filepath.Join(d.dir, mediaID+".webp.skip"),
+	}
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+	if matches, err := filepath.Glob(filepath.Join(d.dir, "chunks", mediaID+"_*.bin")); err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
 }
 
 // GetOrFetchChunk returns the absolute path of a cached chunk file.

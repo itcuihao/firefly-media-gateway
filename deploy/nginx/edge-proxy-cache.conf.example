@@ -1,9 +1,22 @@
 # Firefly Media Gateway - Edge Cache Reverse Proxy Example (for domestic / HK relay nodes)
 #
-# Use this on a relay node (e.g. gd1/sh1 with an ICP-filed domain, or an HK optimized VPS)
+# Use this on a domestic relay node (with an ICP-filed domain) or an HK optimized VPS
 # to cache immutable /media/* objects locally on SSD while pulling misses from the origin server.
 
-proxy_cache_path /var/cache/nginx/firefly_media levels=1:2 keys_zone=firefly_media:100m max_size=30g inactive=30d use_temp_path=off;
+# Normalize Accept header to 2 values so different browsers share the same cache entry
+# while still negotiating WebP accurately with the origin server.
+map $http_accept $edge_accept {
+    default        "*/*";
+    "~*image/webp" "image/webp";
+}
+
+upstream firefly_origin {
+    # Point directly to the origin server IP/port (bypassing Cloudflare between relay and origin)
+    server ORIGIN_SERVER_IP:9090;
+    keepalive 32;
+}
+
+proxy_cache_path /var/cache/nginx/firefly_media levels=1:2 keys_zone=firefly_media:100m max_size=50g inactive=30d use_temp_path=off;
 
 server {
     server_name cdn.example.com;
@@ -14,33 +27,61 @@ server {
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
 
-    # Match media streaming & download routes (/media/* and /api/v1/media/*/stream)
-    location ~* ^/(media/|api/v1/media/.+/stream) {
-        # Point directly to the origin server IP/port (bypassing Cloudflare between relay and origin)
-        proxy_pass http://ORIGIN_SERVER_IP:9090;
+    # 1. Images & general media (/media/{id} and /api/v1/media/{id})
+    #    Do NOT enable `slice` here: slicing turns small image GETs into Range requests,
+    #    which conflicts with dynamic WebP negotiation and origin disk-cache fast paths.
+    location ~* ^/(media/[^/]+|api/v1/media/[^/]+)$ {
+        proxy_pass http://firefly_origin;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host firefly.example.com;
+        proxy_set_header Accept $edge_accept;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
-        # Enable byte-range slicing from cached objects
-        slice 5m;
-        proxy_set_header Range $slice_range;
+        # Ignore X-Accel-Buffering so Nginx can always buffer and write cacheable responses to SSD.
+        # Do NOT ignore Cache-Control: private assets emit `Cache-Control: private, no-cache`
+        # and must never be stored in shared edge cache.
+        proxy_ignore_headers X-Accel-Buffering;
 
         proxy_cache firefly_media;
-        proxy_cache_key "$scheme$proxy_host$uri$is_args$args|$slice_range|$http_accept";
+        proxy_cache_key "$scheme$proxy_host$uri$is_args$args|$edge_accept";
+        proxy_cache_valid 200 30d;
+        proxy_cache_valid 404 1m;
 
-        # Cache both full files (200) and byte-range slices (206) for 30 days
-        proxy_cache_valid 200 206 30d;
-
-        # Merge concurrent requests for the same slice to prevent origin thundering herd
+        # Merge concurrent misses for the same object to prevent origin thundering herd
         proxy_cache_lock on;
         proxy_cache_lock_timeout 10s;
         proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
         proxy_cache_revalidate on;
 
-        add_header X-Edge-Cache $upstream_cache_status;
+        add_header X-Edge-Cache $upstream_cache_status always;
+    }
+
+    # 2. Large video / chunked streaming routes (/media/{id}/stream and /api/v1/media/{id}/stream)
+    #    Enable 5MB byte-range slicing for smooth seeking and partial caching.
+    location ~* ^/(media/.+/stream|api/v1/media/.+/stream)$ {
+        proxy_pass http://firefly_origin;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host firefly.example.com;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_ignore_headers X-Accel-Buffering;
+
+        slice 5m;
+        proxy_set_header Range $slice_range;
+
+        proxy_cache firefly_media;
+        proxy_cache_key "$scheme$proxy_host$uri$is_args$args|$slice_range";
+        proxy_cache_valid 200 206 30d;
+
+        proxy_cache_lock on;
+        proxy_cache_lock_timeout 10s;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_revalidate on;
+
+        add_header X-Edge-Cache $upstream_cache_status always;
     }
 }
 

@@ -126,7 +126,36 @@ func TestDynamicWebPConversion(t *testing.T) {
 	logger := log.New(io.Discard, "", 0)
 	srv := NewServer(svc, "test-token", "", "", "", "http://localhost:8080", nil, "sqlite", "direct", "test-commit", logger)
 
-	// 5. Test Case 1: Request with Accept: image/webp
+	// 5. Test Case 1: Cold cache miss with Accept: image/webp returns original immediately (non-blocking)
+	//    and warms data/cache/webp/test-img.webp asynchronously in the background.
+	reqCold := httptest.NewRequest("GET", "/api/v1/media/test-img", nil)
+	reqCold.Header.Set("Accept", "image/webp")
+	reqCold.SetPathValue("mediaId", "test-img")
+
+	rrCold := httptest.NewRecorder()
+	srv.serveMediaBinary(rrCold, reqCold)
+
+	if rrCold.Code != http.StatusOK {
+		t.Fatalf("expected status 200 on cold miss, got %d", rrCold.Code)
+	}
+	if ct := rrCold.Header().Get("Content-Type"); ct != "image/png" {
+		t.Errorf("expected original image/png on cold miss for minimal TTFB, got %q", ct)
+	}
+
+	// Wait for background WebP generation into data/cache/webp/
+	cacheFile := filepath.Join(cacheDir, "webp", "test-img.webp")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(cacheFile); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(cacheFile); os.IsNotExist(err) {
+		t.Fatalf("expected async webp cache file %q to be created, but it was not", cacheFile)
+	}
+
+	// Test Case 1b: Subsequent request with Accept: image/webp serves cached WebP
 	req := httptest.NewRequest("GET", "/api/v1/media/test-img", nil)
 	req.Header.Set("Accept", "image/webp")
 	req.SetPathValue("mediaId", "test-img")
@@ -142,12 +171,6 @@ func TestDynamicWebPConversion(t *testing.T) {
 	contentType := resp.Header.Get("Content-Type")
 	if contentType != "image/webp" {
 		t.Errorf("expected Content-Type image/webp, got %q", contentType)
-	}
-
-	// Verify cache file was created
-	cacheFile := filepath.Join(cacheDir, "test-img.webp")
-	if _, err := os.Stat(cacheFile); os.IsNotExist(err) {
-		t.Errorf("expected cache file %q to be created, but it was not", cacheFile)
 	}
 
 	// Verify Cache-Control header
@@ -189,6 +212,80 @@ func TestDynamicWebPConversion(t *testing.T) {
 	contentTypeRaw := respRaw.Header.Get("Content-Type")
 	if strings.Contains(contentTypeRaw, "webp") {
 		t.Errorf("expected raw PNG, got %q", contentTypeRaw)
+	}
+}
+
+func TestWarmUploadedAssetAndDeleteCleanup(t *testing.T) {
+	tempDir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	dc, err := NewDiskCache(tempDir, 10*1024*1024, logger)
+	if err != nil {
+		t.Fatalf("NewDiskCache failed: %v", err)
+	}
+
+	repo := &mockRepository{
+		asset: media.Asset{
+			ID:        "warm-img-1",
+			Provider:  "mock",
+			MIMEType:  "image/png",
+			SizeBytes: 120,
+			Status:    media.StatusActive,
+		},
+	}
+	prov := &mockProvider{url: "http://unused.local"}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	srv := NewServer(svc, "test-token", "", "", "", "http://localhost:8080", nil, "sqlite", "direct", "test-commit", logger)
+	srv.SetDiskCache(dc)
+
+	// Create a real PNG temp file to simulate an uploaded image
+	tmpFile, err := os.CreateTemp(tempDir, "upload-*.png")
+	if err != nil {
+		t.Fatalf("create temp png: %v", err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 20, 20))
+	draw.Draw(img, img.Bounds(), &image.Uniform{color.RGBA{10, 120, 240, 255}}, image.Point{}, draw.Src)
+	if err := png.Encode(tmpFile, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	_, _ = tmpFile.Seek(0, io.SeekStart)
+
+	// Trigger post-upload cache warming
+	srv.WarmUploadedAsset(repo.asset, tmpFile)
+	_ = tmpFile.Close()
+
+	// Original file must be cached synchronously
+	origPath := filepath.Join(tempDir, "files", "warm-img-1.bin")
+	if _, err := os.Stat(origPath); os.IsNotExist(err) {
+		t.Fatalf("expected uploaded file to be cached at %q", origPath)
+	}
+
+	// WebP variant should be generated asynchronously
+	webpPath := dc.WebPPath("warm-img-1")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(webpPath); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(webpPath); os.IsNotExist(err) {
+		t.Fatalf("expected async webp file at %q", webpPath)
+	}
+
+	// Delete should remove both original and webp cache files from disk
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/media/warm-img-1", nil)
+	delReq.Header.Set("Authorization", "Bearer test-token")
+	delReq.SetPathValue("mediaId", "warm-img-1")
+	delRR := httptest.NewRecorder()
+	srv.handleDelete(delRR, delReq)
+	if delRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from handleDelete, got %d", delRR.Code)
+	}
+	if _, err := os.Stat(origPath); !os.IsNotExist(err) {
+		t.Errorf("expected %q to be deleted after handleDelete", origPath)
+	}
+	if _, err := os.Stat(webpPath); !os.IsNotExist(err) {
+		t.Errorf("expected %q to be deleted after handleDelete", webpPath)
 	}
 }
 
@@ -342,6 +439,54 @@ func TestPrivateAssetCacheControl(t *testing.T) {
 	}
 	if xab := rr.Header().Get("X-Accel-Buffering"); xab != "no" {
 		t.Errorf("expected X-Accel-Buffering: no, got %q", xab)
+	}
+}
+
+func TestPublicMediaAccelBufferingPolicy(t *testing.T) {
+	repo := &mockRepository{
+		asset: media.Asset{
+			ID:        "public-img",
+			Provider:  "mock",
+			MIMEType:  "image/jpeg",
+			SizeBytes: 2048,
+			Project:   "default",
+			Status:    media.StatusActive,
+		},
+	}
+	prov := &mockProvider{url: "http://mock.url"}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	logger := log.New(io.Discard, "", 0)
+	srv := NewServer(svc, "secret-token", "", "", "", "http://localhost:8080", nil, "sqlite", "direct", "test-commit", logger)
+
+	// 1. Public non-chunked image GET/HEAD on /media/{id} should NOT set X-Accel-Buffering: no
+	req := httptest.NewRequest(http.MethodHead, "/media/public-img", nil)
+	req.SetPathValue("mediaId", "public-img")
+	rr := httptest.NewRecorder()
+	srv.serveMediaBinary(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rr.Code)
+	}
+	if xab := rr.Header().Get("X-Accel-Buffering"); xab != "" {
+		t.Errorf("expected empty X-Accel-Buffering for public image route so Nginx proxy_cache can cache it, got %q", xab)
+	}
+
+	// 2. Explicit /stream route should still emit X-Accel-Buffering: no
+	streamReq := httptest.NewRequest(http.MethodHead, "/media/public-img/stream", nil)
+	streamReq.SetPathValue("mediaId", "public-img")
+	streamRR := httptest.NewRecorder()
+	srv.serveMediaBinary(streamRR, streamReq)
+	if xab := streamRR.Header().Get("X-Accel-Buffering"); xab != "no" {
+		t.Errorf("expected X-Accel-Buffering: no for /stream route, got %q", xab)
+	}
+
+	// 3. Range request should still emit X-Accel-Buffering: no
+	rangeReq := httptest.NewRequest(http.MethodHead, "/media/public-img", nil)
+	rangeReq.Header.Set("Range", "bytes=0-1023")
+	rangeReq.SetPathValue("mediaId", "public-img")
+	rangeRR := httptest.NewRecorder()
+	srv.serveMediaBinary(rangeRR, rangeReq)
+	if xab := rangeRR.Header().Get("X-Accel-Buffering"); xab != "no" {
+		t.Errorf("expected X-Accel-Buffering: no for Range request, got %q", xab)
 	}
 }
 
