@@ -138,7 +138,7 @@ func (s *Server) WarmUploadedAsset(asset media.Asset, file *os.File) {
 	cachedPath, err := s.diskCache.PutFile(fileKey, file)
 	if err != nil {
 		if s.logger != nil {
-			s.logger.Printf("[CACHE] warm upload failed for %q: %v", asset.ID, err)
+			s.logger.Printf("[CACHE] warm upload failed for %q: %v", asset.ID, provider.RedactCredentials(err.Error()))
 		}
 		return
 	}
@@ -367,12 +367,14 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Project   string `json:"project"`
-		Usage     string `json:"usage"`
-		FileName  string `json:"fileName"`
-		MIMEType  string `json:"mimeType"`
-		SizeBytes int64  `json:"sizeBytes"`
-		SHA256    string `json:"sha256"`
+		Project    string `json:"project"`
+		Usage      string `json:"usage"`
+		FileName   string `json:"fileName"`
+		MIMEType   string `json:"mimeType"`
+		SizeBytes  int64  `json:"sizeBytes"`
+		SHA256     string `json:"sha256"`
+		NoResize   bool   `json:"no_resize"`
+		SkipResize bool   `json:"skipResize"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid request body", err)
@@ -387,6 +389,9 @@ func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		DeclaredMIMEType: body.MIMEType,
 		SizeBytes:        body.SizeBytes,
 		SHA256:           body.SHA256,
+		SkipResize: body.NoResize || body.SkipResize ||
+			strings.EqualFold(r.URL.Query().Get("no_resize"), "true") ||
+			strings.EqualFold(r.URL.Query().Get("skipResize"), "true"),
 		OverrideProvider: overrideProvider,
 	})
 	if err != nil {
@@ -491,18 +496,13 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.checkAccess(r, asset) {
-		s.logger.Printf("[AUTH]  %s %s => 401 unauthorized for private asset %q", r.Method, r.URL.RequestURI(), mediaID)
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+	if asset.Status != media.StatusActive {
+		s.writeDomainError(w, r, media.ErrNotFound)
 		return
 	}
-
-	// Public media reads must never allow client-supplied Worker URL/token overrides (prevents SSRF and token leakage).
-	var overrideProvider provider.StorageProvider
-
-	streamInfo, err := s.svc.StreamAsset(r.Context(), mediaID, overrideProvider)
-	if err != nil {
-		s.writeDomainError(w, r, err)
+	if !s.checkAccess(r, asset) {
+		s.logger.Printf("[AUTH]  %s %s => 401 unauthorized for private asset %q", r.Method, r.URL.EscapedPath(), mediaID)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
 
@@ -528,7 +528,7 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	// Emitting X-Accel-Buffering: no on public static image responses would prevent downstream Nginx proxy_cache from caching them.
 	isStreamRoute := strings.HasSuffix(r.URL.Path, "/stream")
 	isRangeReq := strings.TrimSpace(r.Header.Get("Range")) != ""
-	if !isPublic || streamInfo.IsChunked || isStreamRoute || isRangeReq {
+	if !isPublic || asset.IsChunked || isStreamRoute || isRangeReq {
 		w.Header().Set("X-Accel-Buffering", "no")
 	}
 
@@ -539,7 +539,7 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	}
 	webpETag := fmt.Sprintf("%q", "webp-"+mediaID)
 
-	compressibleImg := disposition == "inline" && !streamInfo.IsChunked && isCompressibleImage(asset.MIMEType) && r.URL.Query().Get("raw") != "true"
+	compressibleImg := disposition == "inline" && !asset.IsChunked && isCompressibleImage(asset.MIMEType) && r.URL.Query().Get("raw") != "true"
 	wantsWebP := compressibleImg && clientAcceptsWebP(r)
 	webpPath, hasWebP := "", false
 	if wantsWebP {
@@ -553,25 +553,6 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", webpETag)
 	} else {
 		w.Header().Set("ETag", etag)
-	}
-
-	// HEAD fast-path: return metadata headers without downloading payload
-	if r.Method == http.MethodHead {
-		if hasWebP {
-			s.serveCachedWebPFile(w, r, mediaID, webpPath, cacheControl)
-			return
-		}
-		if pendingWebP {
-			w.Header().Set("Cache-Control", "no-store")
-		}
-		if streamInfo.TotalBytes > 0 {
-			w.Header().Set("Content-Length", strconv.FormatInt(streamInfo.TotalBytes, 10))
-		}
-		if streamInfo.MIMEType != "" {
-			w.Header().Set("Content-Type", streamInfo.MIMEType)
-		}
-		w.WriteHeader(http.StatusOK)
-		return
 	}
 
 	// If-None-Match 304 handling (only for non-Range requests)
@@ -590,16 +571,50 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if streamInfo.IsChunked {
-		s.proxyChunkedMedia(w, r, streamInfo, mediaID, cacheControl)
+	if hasWebP {
+		s.serveCachedWebPFile(w, r, mediaID, webpPath, cacheControl)
 		return
 	}
 
-	if wantsWebP {
-		if hasWebP {
-			s.serveCachedWebPFile(w, r, mediaID, webpPath, cacheControl)
+	// HEAD fast-path: return metadata headers without downloading payload
+	if r.Method == http.MethodHead {
+		if pendingWebP {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if asset.SizeBytes > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(asset.SizeBytes, 10))
+		}
+		if asset.MIMEType != "" {
+			w.Header().Set("Content-Type", asset.MIMEType)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Keep the file open across WebP negotiation so eviction cannot turn a hit into a failed read.
+	var cached *os.File
+	if s.diskCache != nil && asset.SizeBytes > 0 {
+		if path, ok := s.diskCache.HasFile(mediaID+".bin", asset.SizeBytes); ok {
+			cached, _ = os.Open(path)
+		}
+	}
+	streamInfo := media.StreamInfo{TotalBytes: asset.SizeBytes, MIMEType: asset.MIMEType}
+	if cached != nil {
+		defer cached.Close()
+	} else {
+		// Public reads must never use client-supplied Worker overrides.
+		streamInfo, err = s.svc.StreamAsset(r.Context(), mediaID, nil)
+		if err != nil {
+			s.writeDomainError(w, r, err)
 			return
 		}
+		if streamInfo.IsChunked {
+			s.proxyChunkedMedia(w, r, streamInfo, mediaID, cacheControl)
+			return
+		}
+	}
+
+	if wantsWebP {
 		// Explicit ?format=webp converts synchronously; automatic Accept negotiation converts asynchronously
 		// in the background so cold-start requests return the original image with minimal TTFB.
 		if r.URL.Query().Get("format") == "webp" {
@@ -615,6 +630,10 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if cached != nil {
+		serveCachedOriginal(w, r, cached, mediaID, streamInfo.MIMEType)
+		return
+	}
 	s.proxySingleMedia(w, r, streamInfo, mediaID, cacheControl)
 }
 
@@ -698,7 +717,7 @@ func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, media
 
 	cachePath, err := s.convertAndSaveWebP(mediaID, streamInfo, "")
 	if err != nil {
-		s.logger.Printf("[WEBP] conversion failed for %q: %v", mediaID, err)
+		s.logger.Printf("[WEBP] conversion failed for %q: %v", mediaID, provider.RedactCredentials(err.Error()))
 		return false
 	}
 	if cachePath == "" {
@@ -792,6 +811,9 @@ func (s *Server) convertAndSaveWebP(mediaID string, streamInfo media.StreamInfo,
 			}
 		}
 
+		if _, err := media.DecodeImageConfig(bytes.NewReader(origData)); err != nil {
+			return nil, fmt.Errorf("check image dimensions: %w", err)
+		}
 		img, _, err := image.Decode(bytes.NewReader(origData))
 		if err != nil {
 			return nil, fmt.Errorf("decode image: %w", err)
@@ -845,44 +867,31 @@ func (s *Server) convertAndSaveWebP(mediaID string, streamInfo media.StreamInfo,
 	return sfPath, nil
 }
 
+func serveCachedOriginal(w http.ResponseWriter, r *http.Request, f *os.File, mediaID, mimeType string) {
+	if mimeType != "" {
+		w.Header().Set("Content-Type", mimeType)
+	}
+	var modTime time.Time
+	if fi, err := f.Stat(); err == nil {
+		modTime = fi.ModTime()
+	}
+	http.ServeContent(w, r, mediaID, modTime, f)
+}
+
 func (s *Server) proxySingleMedia(w http.ResponseWriter, r *http.Request, streamInfo media.StreamInfo, mediaID string, cacheControl string) {
 	// Attempt to serve from disk cache if file size is known and within reasonable bounds (<= 100MB)
 	if s.diskCache != nil && streamInfo.TotalBytes > 0 && streamInfo.TotalBytes <= 100*1024*1024 {
 		fileKey := fmt.Sprintf("%s.bin", mediaID)
-		filePath, cached := s.diskCache.HasFile(fileKey, streamInfo.TotalBytes)
-		isRange := strings.TrimSpace(r.Header.Get("Range")) != ""
-
-		// For cache miss on Range requests or large files (> 5MB), stream immediately for instant TTFB
-		// and warm the SSD disk cache asynchronously in the background.
-		if !cached && (isRange || streamInfo.TotalBytes > 5*1024*1024) {
-			go func(url string, hdrs map[string]string, size int64, key string) {
-				_, _ = s.diskCache.GetOrFetchFile(context.Background(), key, size, url, hdrs)
-			}(streamInfo.StreamURL, streamInfo.Headers, streamInfo.TotalBytes, fileKey)
-		} else {
-			if !cached {
-				var err error
-				filePath, err = s.diskCache.GetOrFetchFile(r.Context(), fileKey, streamInfo.TotalBytes, streamInfo.StreamURL, streamInfo.Headers)
-				cached = err == nil
-			}
-			if cached {
-				f, err := os.Open(filePath)
-				if err == nil {
-					defer f.Close()
-					if streamInfo.MIMEType != "" {
-						w.Header().Set("Content-Type", streamInfo.MIMEType)
-					}
-					if w.Header().Get("Accept-Ranges") == "" {
-						w.Header().Set("Accept-Ranges", "bytes")
-					}
-					w.Header().Set("Cache-Control", cacheControl)
-					fi, _ := f.Stat()
-					var modTime time.Time
-					if fi != nil {
-						modTime = fi.ModTime()
-					}
-					http.ServeContent(w, r, mediaID, modTime, f)
-					return
-				}
+		// Stream Range requests and large files immediately while warming the cache.
+		if strings.TrimSpace(r.Header.Get("Range")) != "" || streamInfo.TotalBytes > 5*1024*1024 {
+			go func() {
+				_, _ = s.diskCache.GetOrFetchFile(context.Background(), fileKey, streamInfo.TotalBytes, streamInfo.StreamURL, streamInfo.Headers)
+			}()
+		} else if path, err := s.diskCache.GetOrFetchFile(r.Context(), fileKey, streamInfo.TotalBytes, streamInfo.StreamURL, streamInfo.Headers); err == nil {
+			if f, err := os.Open(path); err == nil {
+				defer f.Close()
+				serveCachedOriginal(w, r, f, mediaID, streamInfo.MIMEType)
+				return
 			}
 		}
 	}
@@ -921,11 +930,16 @@ func (s *Server) proxySingleMedia(w http.ResponseWriter, r *http.Request, stream
 	bufPtr := streamCopyBufPool.Get().(*[]byte)
 	defer streamCopyBufPool.Put(bufPtr)
 	if _, err := io.CopyBuffer(w, resp.Body, *bufPtr); err != nil {
-		s.logger.Printf("[WARN]  stream media failed: %v", err)
+		s.logger.Printf("[WARN]  stream media failed: %v", provider.RedactCredentials(err.Error()))
 	}
 }
 
 func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, streamInfo media.StreamInfo, mediaID string, cacheControl string) {
+	chunkCount := streamInfo.ChunkCount
+	if chunkCount <= 0 || streamInfo.ResolveChunk == nil {
+		s.writeError(w, r, http.StatusInternalServerError, "invalid media chunk metadata", nil)
+		return
+	}
 	chunkSize := streamInfo.ChunkSize
 	if chunkSize <= 0 {
 		chunkSize = 15 * 1024 * 1024 // Fallback default chunk size
@@ -968,14 +982,6 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 		w.WriteHeader(http.StatusOK)
 	}
 
-	chunkCount := streamInfo.ChunkCount
-	if chunkCount == 0 {
-		chunkCount = len(streamInfo.ChunkURLs)
-	}
-	if chunkCount <= 0 {
-		return
-	}
-
 	firstChunk := int(start / chunkSize)
 	if firstChunk < 0 {
 		firstChunk = 0
@@ -1002,24 +1008,16 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 		}
 
 		// Lookahead prefetch: resolve next chunk's access URL in background while streaming current chunk
-		if i+1 <= lastChunk && streamInfo.ResolveChunk != nil {
+		if i+1 <= lastChunk {
 			go func(nextIdx int) {
 				_, _, _ = streamInfo.ResolveChunk(r.Context(), nextIdx)
 			}(i + 1)
 		}
 
-		var chunkURL string
-		var chunkHeaders map[string]string
-		if streamInfo.ResolveChunk != nil {
-			var resolveErr error
-			chunkURL, chunkHeaders, resolveErr = streamInfo.ResolveChunk(r.Context(), i)
-			if resolveErr != nil {
-				s.logger.Printf("[WARN]  resolve chunk %d URL failed: %v", i, resolveErr)
-				return
-			}
-		} else if i < len(streamInfo.ChunkURLs) {
-			chunkURL = streamInfo.ChunkURLs[i]
-			chunkHeaders = streamInfo.Headers
+		chunkURL, chunkHeaders, resolveErr := streamInfo.ResolveChunk(r.Context(), i)
+		if resolveErr != nil {
+			s.logger.Printf("[WARN]  resolve chunk %d URL failed: %v", i, provider.RedactCredentials(resolveErr.Error()))
+			return
 		}
 
 		if len(chunkHeaders) == 0 {
@@ -1046,7 +1044,7 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 		}
 
 		if err != nil {
-			s.logger.Printf("[WARN] disk cache miss/fetch failed for chunk %d: %v, falling back to direct stream", i, err)
+			s.logger.Printf("[WARN] disk cache miss/fetch failed for chunk %d: %v, falling back to direct stream", i, provider.RedactCredentials(err.Error()))
 			if !s.streamChunkDirect(w, r, chunkURL, chunkHeaders, relativeStart, relativeEnd, isRange) {
 				return
 			}
@@ -1055,7 +1053,7 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 
 		f, err := os.Open(chunkPath)
 		if err != nil {
-			s.logger.Printf("[WARN] open cached chunk %d failed: %v, falling back to direct stream", i, err)
+			s.logger.Printf("[WARN] open cached chunk %d failed: %v, falling back to direct stream", i, provider.RedactCredentials(err.Error()))
 			if !s.streamChunkDirect(w, r, chunkURL, chunkHeaders, relativeStart, relativeEnd, isRange) {
 				return
 			}
@@ -1064,7 +1062,7 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 
 		if _, err := f.Seek(relativeStart, io.SeekStart); err != nil {
 			f.Close()
-			s.logger.Printf("[WARN] seek cached chunk %d failed: %v", i, err)
+			s.logger.Printf("[WARN] seek cached chunk %d failed: %v", i, provider.RedactCredentials(err.Error()))
 			return
 		}
 
@@ -1072,7 +1070,7 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 		_, copyErr := io.CopyBuffer(w, io.LimitReader(f, neededBytes), *bufPtr)
 		f.Close()
 		if copyErr != nil {
-			s.logger.Printf("[WARN] write chunk %d failed: %v", i, copyErr)
+			s.logger.Printf("[WARN] write chunk %d failed: %v", i, provider.RedactCredentials(copyErr.Error()))
 			return
 		}
 	}
@@ -1081,7 +1079,7 @@ func (s *Server) proxyChunkedMedia(w http.ResponseWriter, r *http.Request, strea
 func (s *Server) streamChunkDirect(w http.ResponseWriter, r *http.Request, chunkURL string, headers map[string]string, relativeStart, relativeEnd int64, isRange bool) bool {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, chunkURL, nil)
 	if err != nil {
-		s.logger.Printf("[WARN] build chunk request failed: %v", err)
+		s.logger.Printf("[WARN] build chunk request failed: %v", provider.RedactCredentials(err.Error()))
 		return false
 	}
 	for k, v := range headers {
@@ -1091,7 +1089,7 @@ func (s *Server) streamChunkDirect(w http.ResponseWriter, r *http.Request, chunk
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		s.logger.Printf("[WARN] fetch chunk range failed: %v", err)
+		s.logger.Printf("[WARN] fetch chunk range failed: %v", provider.RedactCredentials(err.Error()))
 		return false
 	}
 	defer resp.Body.Close()
@@ -1105,7 +1103,7 @@ func (s *Server) streamChunkDirect(w http.ResponseWriter, r *http.Request, chunk
 	if resp.StatusCode == http.StatusOK && isRange {
 		if relativeStart > 0 {
 			if _, err := io.CopyN(io.Discard, resp.Body, relativeStart); err != nil {
-				s.logger.Printf("[WARN] skip to chunk start failed: %v", err)
+				s.logger.Printf("[WARN] skip to chunk start failed: %v", provider.RedactCredentials(err.Error()))
 				return false
 			}
 		}
@@ -1116,7 +1114,7 @@ func (s *Server) streamChunkDirect(w http.ResponseWriter, r *http.Request, chunk
 	bufPtr := streamCopyBufPool.Get().(*[]byte)
 	defer streamCopyBufPool.Put(bufPtr)
 	if _, copyErr := io.CopyBuffer(w, bodyReader, *bufPtr); copyErr != nil {
-		s.logger.Printf("[WARN] write chunk failed: %v", copyErr)
+		s.logger.Printf("[WARN] write chunk failed: %v", provider.RedactCredentials(copyErr.Error()))
 		return false
 	}
 	return true
@@ -1236,7 +1234,7 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err er
 	switch {
 	case errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled:
 		// Client closed connection (request context canceled). No need to return 500.
-		s.logger.Printf("[WARN]  %s %s => client closed connection (context canceled)", r.Method, r.URL.RequestURI())
+		s.logger.Printf("[WARN]  %s %s => client closed connection (context canceled)", r.Method, r.URL.EscapedPath())
 		return
 	case errors.Is(err, media.ErrNotFound):
 		s.writeError(w, r, http.StatusNotFound, "media not found", err)
@@ -1275,14 +1273,17 @@ func writeJSON(w http.ResponseWriter, statusCode int, v any) {
 }
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, statusCode int, message string, err error) {
+	message = provider.RedactCredentials(message)
 	resp := map[string]any{"error": message}
-	if err != nil && statusCode >= 500 {
-		resp["detail"] = "see server logs"
-		s.logger.Printf("[ERROR] %s %s => %d %s | cause: %v", r.Method, r.URL.RequestURI(), statusCode, message, err)
-	}
-	if err != nil && statusCode < 500 {
-		resp["detail"] = err.Error()
-		s.logger.Printf("[WARN]  %s %s => %d %s | detail: %v", r.Method, r.URL.RequestURI(), statusCode, message, err)
+	if err != nil {
+		detail := provider.RedactCredentials(err.Error())
+		if statusCode >= 500 {
+			resp["detail"] = "see server logs"
+			s.logger.Printf("[ERROR] %s %s => %d %s | cause: %s", r.Method, r.URL.EscapedPath(), statusCode, message, detail)
+		} else {
+			resp["detail"] = detail
+			s.logger.Printf("[WARN]  %s %s => %d %s | detail: %s", r.Method, r.URL.EscapedPath(), statusCode, message, detail)
+		}
 	}
 	writeJSON(w, statusCode, resp)
 }
@@ -1292,12 +1293,7 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
 		expected := "Bearer " + s.authToken
 		if auth != expected {
-			// Log the first 12 chars of the received token for debugging (safe partial reveal)
-			got := auth
-			if len(got) > 12 {
-				got = got[:12] + "..."
-			}
-			s.logger.Printf("[AUTH]  %s %s => 401 unauthorized | got=%q", r.Method, r.URL.RequestURI(), got)
+			s.logger.Printf("[AUTH]  %s %s => 401 unauthorized", r.Method, r.URL.EscapedPath())
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1335,7 +1331,7 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
 		s.logger.Printf("[HTTP]  method=%s path=%s status=%d duration_ms=%d remote=%s",
-			r.Method, r.URL.RequestURI(), rw.statusCode, time.Since(start).Milliseconds(), r.RemoteAddr)
+			r.Method, r.URL.EscapedPath(), rw.statusCode, time.Since(start).Milliseconds(), r.RemoteAddr)
 	})
 }
 

@@ -36,7 +36,9 @@ A self-hosted media storage gateway that uses Telegram as unlimited storage back
 
 抽帧的 `timestamps` 可省略或传空数组；此时服务端按视频时长的 15%、30%、50%、70%、85% 自动抽取，30% 帧标记为推荐封面。传入的时间点会限制在视频末尾前 0.1 秒内。响应同时返回视频的 `duration_sec`、`width`、`height` 元数据，调用方无需再下载源视频探测。
 
-普通 multipart 上传可在查询参数或表单中传入 `no_resize=true`，跳过 `usage=cover` 的服务端封面缩放。API 沙盒的「保留原图」也会关闭浏览器端 WebP 转换。
+普通 multipart 上传可在查询参数或表单中传入 `no_resize=true`，跳过 `usage=cover` 的服务端封面缩放。分片上传可在 `POST /api/v1/media/upload/init` 的 JSON 中传入 `"no_resize": true` 或 `"skipResize": true`。API 沙盒的「保留原图」也会关闭浏览器端 WebP 转换。
+
+分片上传封面时，客户端传入的 `sha256` 用于校验原文件。启用缩放时，服务端在处理封面后按最终文件的 SHA-256 去重。对于可读取尺寸的图片，即使跳过缩放，单边超过 16,384 像素或总像素超过 40,000,000 时也会返回 HTTP 413。
 
 ### S3 兼容 API
 

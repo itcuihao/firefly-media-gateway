@@ -3,14 +3,20 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"firefly-media-gateway/internal/provider"
 )
@@ -122,6 +128,7 @@ type fakeRepository struct {
 	activeBySHA256    map[string]Asset
 	activeBySHA256Err error
 	countBySHA256     map[string]int
+	countBySHA256Err  error
 }
 
 func (r *fakeRepository) Create(_ context.Context, input CreateAssetInput) (Asset, error) {
@@ -219,6 +226,9 @@ func (r *fakeRepository) GetActiveBySHA256(_ context.Context, sha string) (Asset
 }
 
 func (r *fakeRepository) CountActiveBySHA256(_ context.Context, sha string) (int, error) {
+	if r.countBySHA256Err != nil {
+		return 0, r.countBySHA256Err
+	}
 	if c, ok := r.countBySHA256[sha]; ok {
 		return c, nil
 	}
@@ -504,5 +514,128 @@ func TestMaybeResizeCover(t *testing.T) {
 	animWebP := []byte("RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00ANIM")
 	if !isAnimatedWebP(animWebP) {
 		t.Errorf("expected isAnimatedWebP to return true for animated WebP header")
+	}
+}
+
+func completeTestUpload(t *testing.T, svc *Service, name string, data []byte) error {
+	t.Helper()
+	ctx := context.Background()
+	init, err := svc.InitChunkedUpload(ctx, InitUploadInput{FileName: name, SizeBytes: int64(len(data))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Validation failures keep the session available for a corrected chunk.
+	t.Cleanup(func() {
+		if sess := svc.uploadSessions[init.UploadID]; sess != nil {
+			(&PreparedUpload{TmpFile: sess.tmpFile}).Cleanup()
+		}
+	})
+	if _, _, err := svc.WriteUploadChunk(ctx, init.UploadID, 0, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.CompleteChunkedUpload(ctx, init.UploadID, nil)
+	return err
+}
+
+func TestUploadImageDimensionLimits(t *testing.T) {
+	svc := NewService(&fakeRepository{}, map[string]provider.StorageProvider{"fake": &errorProvider{name: "fake"}}, "fake", "")
+	for _, size := range []image.Point{{16385, 2}, {2, 16385}, {8000, 5001}} {
+		t.Run(size.String(), func(t *testing.T) {
+			// Only change IHDR and its checksum. Never allocate the advertised pixel buffer.
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 2, 2))); err != nil {
+				t.Fatal(err)
+			}
+			data := append(buf.Bytes(), make([]byte, 100)...)
+			binary.BigEndian.PutUint32(data[16:], uint32(size.X))
+			binary.BigEndian.PutUint32(data[20:], uint32(size.Y))
+			binary.BigEndian.PutUint32(data[29:], crc32.ChecksumIEEE(data[12:29]))
+
+			_, err := svc.Upload(context.Background(), UploadRequest{
+				FileName: "large.png", Reader: bytes.NewReader(data), SkipResize: true,
+			})
+			if !errors.Is(err, ErrFileTooLarge) {
+				t.Fatalf("direct upload: %v", err)
+			}
+			if err := completeTestUpload(t, svc, "large.png", data); !errors.Is(err, ErrFileTooLarge) {
+				t.Fatalf("session upload: %v", err)
+			}
+			prepared, err := PrepareUpload(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer prepared.Cleanup()
+			if _, _, _, _, _, err := maybeResizeCover(prepared.TmpFile, "image/png", prepared.SizeBytes); !errors.Is(err, ErrFileTooLarge) {
+				t.Fatalf("cover resize: %v", err)
+			}
+		})
+	}
+}
+
+func TestDedupLookupFailure(t *testing.T) {
+	dbErr := errors.New("database unavailable")
+	repo := &fakeRepository{activeBySHA256Err: dbErr}
+	svc := NewService(repo, map[string]provider.StorageProvider{"fake": &errorProvider{name: "fake"}}, "fake", "")
+	ctx := context.Background()
+	if _, _, err := svc.TryDedupBySHA256(ctx, strings.Repeat("a", 64), "", "file"); !errors.Is(err, dbErr) {
+		t.Fatalf("probe: %v", err)
+	}
+	if _, err := svc.Upload(ctx, UploadRequest{FileName: "a.txt", Reader: strings.NewReader("abc")}); !errors.Is(err, dbErr) {
+		t.Fatalf("direct upload: %v", err)
+	}
+	if err := completeTestUpload(t, svc, "a.txt", []byte("abc")); !errors.Is(err, dbErr) {
+		t.Fatalf("session upload: %v", err)
+	}
+}
+
+func TestDeleteReferenceCountFailure(t *testing.T) {
+	dbErr := errors.New("count failed")
+	sha := strings.Repeat("b", 64)
+	for _, chunked := range []bool{false, true} {
+		repo := &fakeRepository{
+			asset:            Asset{ID: "asset", Status: StatusActive, Provider: "fake", ProviderFileID: "shared", SHA256: &sha, IsChunked: chunked},
+			chunks:           []Chunk{{ChunkFileID: "shared-chunk"}},
+			countBySHA256Err: dbErr,
+		}
+		p := &fakeProvider{name: "fake"}
+		svc := NewService(repo, map[string]provider.StorageProvider{"fake": p}, "fake", "")
+		_, err := svc.Delete(context.Background(), "asset", nil)
+		if !errors.Is(err, dbErr) || len(p.deletedIDs) != 0 || repo.asset.Status != StatusActive {
+			t.Fatalf("chunked=%t err=%v deleted=%v status=%v", chunked, err, p.deletedIDs, repo.asset.Status)
+		}
+	}
+}
+
+type failingChunksProvider struct {
+	fakeProvider
+	calls   atomic.Int32
+	started chan struct{}
+	cause   error
+}
+
+func (p *failingChunksProvider) Upload(ctx context.Context, in provider.UploadInput) (provider.UploadResult, error) {
+	if p.calls.Add(1) > 2 {
+		return provider.UploadResult{}, errors.New("unexpected service retry")
+	}
+	if strings.HasSuffix(in.FileName, ".chunk0") {
+		select {
+		case <-p.started:
+		case <-ctx.Done():
+		}
+		return provider.UploadResult{}, fmt.Errorf("interrupted: %w", context.Canceled)
+	}
+	close(p.started)
+	<-ctx.Done()
+	return provider.UploadResult{}, p.cause
+}
+
+func TestUploadChunkedPrefersProviderError(t *testing.T) {
+	p := &failingChunksProvider{started: make(chan struct{}), cause: errors.New("provider rate limit")}
+	svc := NewService(&fakeRepository{}, nil, "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := svc.uploadChunked(ctx, p, nil, UploadRequest{FileName: "file"}, "video/mp4", chunkSize+1, "hash")
+	if !errors.Is(err, p.cause) || p.calls.Load() != 2 {
+		t.Fatalf("got err=%v, provider calls=%d", err, p.calls.Load())
 	}
 }

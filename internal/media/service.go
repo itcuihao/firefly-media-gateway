@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -27,13 +28,15 @@ import (
 )
 
 const (
-	minImageSizeBytes int64 = 100                // 100 bytes minimum to reject 1x1 transparent dummy PNGs (e.g. 67B) and empty files
-	maxImageSizeBytes int64 = 10 * 1024 * 1024   // 10MB for images
-	maxVideoSizeBytes int64 = 2000 * 1024 * 1024 // 2GB limit for videos
-	maxAudioSizeBytes        int64 = 50 * 1024 * 1024  // 50MB for audio
-	maxFileSizeBytes         int64 = 500 * 1024 * 1024 // 500MB for generic files
-	chunkSize                int64 = 15 * 1024 * 1024  // 15MB per chunk (under Telegram download limit of 20MB)
-	maxFastStartMP4SizeBytes int64 = 32 * 1024 * 1024  // Skip in-memory qt-faststart above 32MB to avoid OOM
+	maxImageSide                   = 16_384
+	maxImagePixels                 = 40_000_000
+	minImageSizeBytes        int64 = 100                // 100 bytes minimum to reject 1x1 transparent dummy PNGs (e.g. 67B) and empty files
+	maxImageSizeBytes        int64 = 10 * 1024 * 1024   // 10MB for images
+	maxVideoSizeBytes        int64 = 2000 * 1024 * 1024 // 2GB limit for videos
+	maxAudioSizeBytes        int64 = 50 * 1024 * 1024   // 50MB for audio
+	maxFileSizeBytes         int64 = 500 * 1024 * 1024  // 500MB for generic files
+	chunkSize                int64 = 15 * 1024 * 1024   // 15MB per chunk (under Telegram download limit of 20MB)
+	maxFastStartMP4SizeBytes int64 = 32 * 1024 * 1024   // Skip in-memory qt-faststart above 32MB to avoid OOM
 
 	accessCacheTTL   = 45 * time.Minute
 	metaCacheTTL     = 15 * time.Minute
@@ -63,6 +66,7 @@ type uploadSession struct {
 	fileName       string
 	declaredMIME   string
 	expectedSHA256 string
+	SkipResize     bool
 	sizeBytes      int64
 	totalChunks    int
 	tmpFile        *os.File
@@ -108,6 +112,7 @@ type InitUploadInput struct {
 	DeclaredMIMEType string
 	SizeBytes        int64
 	SHA256           string
+	SkipResize       bool
 	OverrideProvider provider.StorageProvider
 }
 
@@ -207,30 +212,16 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Asset, error) 
 		}
 	}
 
-	// Read entire file to temp file (or reuse pre-streamed PreparedUpload)
-	var (
-		tmpFile   *os.File
-		sizeBytes int64
-		shaHex    string
-		sniff     []byte
-		err       error
-	)
-	if req.Prepared != nil && req.Prepared.TmpFile != nil {
-		tmpFile = req.Prepared.TmpFile
-		sizeBytes = req.Prepared.SizeBytes
-		shaHex = req.Prepared.SHA256
-		sniff = req.Prepared.Sniff
-		defer req.Prepared.Cleanup()
-	} else {
-		tmpFile, sizeBytes, shaHex, sniff, err = persistUpload(req.Reader)
+	if req.Prepared == nil || req.Prepared.TmpFile == nil {
+		prepared, err := PrepareUpload(req.Reader)
 		if err != nil {
 			return Asset{}, err
 		}
-		defer os.Remove(tmpFile.Name())
-		defer tmpFile.Close()
+		req.Prepared = prepared
 	}
+	defer req.Prepared.Cleanup()
 
-	mimeType, mediaKind, err := normalizeAndValidateMIME(req.FileName, req.DeclaredContentType, sniff)
+	mimeType, mediaKind, err := normalizeAndValidateMIME(req.FileName, req.DeclaredContentType, req.Prepared.Sniff)
 	if err != nil {
 		return Asset{}, err
 	}
@@ -243,38 +234,64 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Asset, error) 
 		return Asset{}, fmt.Errorf("usage must be one of: cover, scene, avatar, audio, file")
 	}
 
-	// Validate size limits and image sanity
+	if err := validateUploadSize(req.Prepared.TmpFile, mimeType, mediaKind, req.Prepared.SizeBytes); err != nil {
+		return Asset{}, err
+	}
+	return s.finishUpload(ctx, p, req, mimeType, mediaKind)
+}
+
+// DecodeImageConfig checks dimensions before allocating a full image, including for cached originals.
+func DecodeImageConfig(r io.Reader) (image.Config, error) {
+	cfg, _, err := image.DecodeConfig(r)
+	if err != nil {
+		return image.Config{}, err
+	}
+	if cfg.Width > maxImageSide || cfg.Height > maxImageSide || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return image.Config{}, fmt.Errorf("image dimensions exceed limit (%dx%d): %w", cfg.Width, cfg.Height, ErrFileTooLarge)
+	}
+	return cfg, nil
+}
+
+func validateUploadSize(tmpFile *os.File, mimeType, mediaKind string, sizeBytes int64) error {
 	if mediaKind == "image" {
 		if mimeType != "image/svg+xml" && sizeBytes < minImageSizeBytes {
-			return Asset{}, fmt.Errorf("image file too small (%d bytes, min %d bytes required), empty or 1x1 dummy placeholders are rejected: %w", sizeBytes, minImageSizeBytes, ErrInvalidFileType)
+			return fmt.Errorf("image file too small (%d bytes, min %d bytes required), empty or 1x1 dummy placeholders are rejected: %w", sizeBytes, minImageSizeBytes, ErrInvalidFileType)
 		}
 		if sizeBytes > maxImageSizeBytes {
-			return Asset{}, fmt.Errorf("image exceeds %d bytes: %w", maxImageSizeBytes, ErrFileTooLarge)
+			return fmt.Errorf("image exceeds %d bytes: %w", maxImageSizeBytes, ErrFileTooLarge)
 		}
 
-		// Decode dimensions to reject 1x1 dummy/placeholder images
-		if cfg, _, err := image.DecodeConfig(tmpFile); err == nil {
-			if cfg.Width <= 1 && cfg.Height <= 1 {
-				return Asset{}, fmt.Errorf("image dimensions too small (%dx%d), 1x1 dummy placeholders are rejected: %w", cfg.Width, cfg.Height, ErrInvalidFileType)
-			}
+		// Read from byte zero regardless of the writer's offset. Unsupported formats pass through without decoding.
+		cfg, err := DecodeImageConfig(io.NewSectionReader(tmpFile, 0, sizeBytes))
+		if errors.Is(err, ErrFileTooLarge) {
+			return err
 		}
-		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-			return Asset{}, fmt.Errorf("seek tmpFile failed: %w", err)
+		if err == nil && cfg.Width <= 1 && cfg.Height <= 1 {
+			return fmt.Errorf("image dimensions too small (%dx%d), 1x1 dummy placeholders are rejected: %w", cfg.Width, cfg.Height, ErrInvalidFileType)
 		}
 	}
 	if mediaKind == "video" && sizeBytes > maxVideoSizeBytes {
-		return Asset{}, fmt.Errorf("video exceeds %d bytes: %w", maxVideoSizeBytes, ErrFileTooLarge)
+		return fmt.Errorf("video exceeds %d bytes: %w", maxVideoSizeBytes, ErrFileTooLarge)
 	}
 	if mediaKind == "audio" && sizeBytes > maxAudioSizeBytes {
-		return Asset{}, fmt.Errorf("audio exceeds %d bytes: %w", maxAudioSizeBytes, ErrFileTooLarge)
+		return fmt.Errorf("audio exceeds %d bytes: %w", maxAudioSizeBytes, ErrFileTooLarge)
 	}
 	if mediaKind == "file" && sizeBytes > maxFileSizeBytes {
-		return Asset{}, fmt.Errorf("file exceeds %d bytes: %w", maxFileSizeBytes, ErrFileTooLarge)
+		return fmt.Errorf("file exceeds %d bytes: %w", maxFileSizeBytes, ErrFileTooLarge)
 	}
 
+	return nil
+}
+
+// finishUpload uses the final cover bytes for deduplication. The caller owns the original file.
+func (s *Service) finishUpload(ctx context.Context, p provider.StorageProvider, req UploadRequest, mimeType, mediaKind string) (Asset, error) {
+	tmpFile, sizeBytes, shaHex := req.Prepared.TmpFile, req.Prepared.SizeBytes, req.Prepared.SHA256
 	// Auto-resize static cover images to <= 720px width before SHA-256 dedup and upload
 	if mediaKind == "image" && req.Usage == "cover" && !req.SkipResize {
 		if resizedFile, newMIME, newSize, newSHA, replaced, rErr := maybeResizeCover(tmpFile, mimeType, sizeBytes); rErr != nil {
+			if errors.Is(rErr, ErrFileTooLarge) {
+				return Asset{}, rErr
+			}
 			log.Printf("cover resize failed, using original image: %v", rErr)
 		} else if replaced {
 			defer os.Remove(resizedFile.Name())
@@ -329,6 +346,8 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Asset, error) 
 		}
 
 		return asset, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return Asset{}, fmt.Errorf("lookup duplicate asset: %w", err)
 	}
 
 	// Apply MP4 faststart (move moov atom to file head) only within safe memory budget
@@ -445,7 +464,7 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 				select {
 				case <-ctxWorker.Done():
 					resCh <- chunkResult{index: task.index, err: ctxWorker.Err()}
-					continue
+					return
 				default:
 				}
 
@@ -455,32 +474,15 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 					currentChunkSize = sizeBytes - start
 				}
 
-				var upResult provider.UploadResult
-				var uploadErr error
-
-				// Retry up to 3 times per chunk
-				for attempt := 0; attempt < 3; attempt++ {
-					chunkReader := io.NewSectionReader(tmpFile, start, currentChunkSize)
-					chunkName := fmt.Sprintf("%s.chunk%d", req.FileName, task.index)
-					upResult, uploadErr = p.Upload(ctxWorker, provider.UploadInput{
-						FileName: chunkName,
-						MIMEType: mimeType,
-						Reader:   chunkReader,
-					})
-					if uploadErr == nil {
-						break
-					}
-					select {
-					case <-ctxWorker.Done():
-						uploadErr = ctxWorker.Err()
-						break
-					case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
-					}
-				}
-
+				// Providers own retries and can rewind the section reader.
+				upResult, uploadErr := p.Upload(ctxWorker, provider.UploadInput{
+					FileName: fmt.Sprintf("%s.chunk%d", req.FileName, task.index),
+					MIMEType: mimeType,
+					Reader:   io.NewSectionReader(tmpFile, start, currentChunkSize),
+				})
 				if uploadErr != nil {
-					cancelWorker()
 					resCh <- chunkResult{index: task.index, err: uploadErr}
+					cancelWorker()
 					return
 				}
 
@@ -500,7 +502,7 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 	var providerBucketOrChat *string
 
 	for res := range resCh {
-		if res.err != nil && firstErr == nil {
+		if res.err != nil && (firstErr == nil || errors.Is(firstErr, context.Canceled)) {
 			firstErr = res.err
 		}
 		if res.err == nil {
@@ -812,9 +814,10 @@ func (s *Service) Delete(ctx context.Context, id string, overrideProvider provid
 	skipPhysicalDelete := false
 	if asset.SHA256 != nil {
 		count, err := s.repo.CountActiveBySHA256(ctx, *asset.SHA256)
-		if err == nil && count > 1 {
-			skipPhysicalDelete = true
+		if err != nil {
+			return Asset{}, fmt.Errorf("count active asset references: %w", err)
 		}
+		skipPhysicalDelete = count > 1
 	}
 
 	if asset.IsChunked {
@@ -862,8 +865,11 @@ func (s *Service) TryDedupBySHA256(ctx context.Context, shaHex, project, usage s
 		return Asset{}, false, nil
 	}
 	existingAsset, err := s.repo.GetActiveBySHA256(ctx, shaHex)
-	if err != nil {
+	if errors.Is(err, ErrNotFound) {
 		return Asset{}, false, nil
+	}
+	if err != nil {
+		return Asset{}, false, fmt.Errorf("lookup duplicate asset: %w", err)
 	}
 
 	project = strings.TrimSpace(project)
@@ -959,14 +965,13 @@ func (s *Service) InitChunkedUpload(ctx context.Context, in InitUploadInput) (In
 		return InitUploadOutput{}, fmt.Errorf("file exceeds %d bytes: %w", maxVideoSizeBytes, ErrFileTooLarge)
 	}
 
-	// Instant deduplication pre-check if client provided SHA-256
-	if asset, hit, err := s.TryDedupBySHA256(ctx, in.SHA256, project, usage); err != nil {
-		return InitUploadOutput{}, err
-	} else if hit {
-		return InitUploadOutput{
-			Duplicated: true,
-			Asset:      &asset,
-		}, nil
+	// A cover's client hash describes the original, not the resized object.
+	if usage != "cover" || in.SkipResize {
+		if asset, hit, err := s.TryDedupBySHA256(ctx, in.SHA256, project, usage); err != nil {
+			return InitUploadOutput{}, err
+		} else if hit {
+			return InitUploadOutput{Duplicated: true, Asset: &asset}, nil
+		}
 	}
 
 	tmpFile, err := os.CreateTemp("", "media-session-*")
@@ -991,6 +996,7 @@ func (s *Service) InitChunkedUpload(ctx context.Context, in InitUploadInput) (In
 		fileName:       fileName,
 		declaredMIME:   in.DeclaredMIMEType,
 		expectedSHA256: expectedSHA,
+		SkipResize:     in.SkipResize,
 		sizeBytes:      in.SizeBytes,
 		totalChunks:    totalChunks,
 		tmpFile:        tmpFile,
@@ -1193,30 +1199,8 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		return Asset{}, err
 	}
 
-	if mediaKind == "image" {
-		if mimeType != "image/svg+xml" && sizeBytes < minImageSizeBytes {
-			return Asset{}, fmt.Errorf("image file too small (%d bytes, min %d bytes required), empty or 1x1 dummy placeholders are rejected: %w", sizeBytes, minImageSizeBytes, ErrInvalidFileType)
-		}
-		if sizeBytes > maxImageSizeBytes {
-			return Asset{}, fmt.Errorf("image exceeds %d bytes: %w", maxImageSizeBytes, ErrFileTooLarge)
-		}
-		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-			return Asset{}, fmt.Errorf("seek tmpFile failed: %w", err)
-		}
-		if cfg, _, err := image.DecodeConfig(tmpFile); err == nil {
-			if cfg.Width <= 1 && cfg.Height <= 1 {
-				return Asset{}, fmt.Errorf("image dimensions too small (%dx%d), 1x1 dummy placeholders are rejected: %w", cfg.Width, cfg.Height, ErrInvalidFileType)
-			}
-		}
-	}
-	if mediaKind == "video" && sizeBytes > maxVideoSizeBytes {
-		return Asset{}, fmt.Errorf("video exceeds %d bytes: %w", maxVideoSizeBytes, ErrFileTooLarge)
-	}
-	if mediaKind == "audio" && sizeBytes > maxAudioSizeBytes {
-		return Asset{}, fmt.Errorf("audio exceeds %d bytes: %w", maxAudioSizeBytes, ErrFileTooLarge)
-	}
-	if mediaKind == "file" && sizeBytes > maxFileSizeBytes {
-		return Asset{}, fmt.Errorf("file exceeds %d bytes: %w", maxFileSizeBytes, ErrFileTooLarge)
+	if err := validateUploadSize(tmpFile, mimeType, mediaKind, sizeBytes); err != nil {
+		return Asset{}, err
 	}
 
 	shaHex := precomputedSHA
@@ -1246,68 +1230,15 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		usage = defaultUsageByMediaKind(mediaKind)
 	}
 
-	if existingAsset, err := s.repo.GetActiveBySHA256(ctx, shaHex); err == nil {
-		assetID := newUUID()
-		ext := extByMIME(mimeType)
-		publicURL := fmt.Sprintf("/media/%s%s", assetID, ext)
-		var newChunks []Chunk
-		if existingAsset.IsChunked {
-			chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
-			if err != nil {
-				return Asset{}, fmt.Errorf("duplicate asset get chunks failed: %w", err)
-			}
-			newChunks = make([]Chunk, len(chunks))
-			for i, c := range chunks {
-				newChunks[i] = Chunk{
-					AssetID:     assetID,
-					ChunkIndex:  c.ChunkIndex,
-					ChunkFileID: c.ChunkFileID,
-				}
-			}
-		}
-		asset, err := s.repo.CreateAssetWithChunks(ctx, CreateAssetInput{
-			ID:                   assetID,
-			Provider:             existingAsset.Provider,
-			ProviderFileID:       existingAsset.ProviderFileID,
-			ProviderBucketOrChat: existingAsset.ProviderBucketOrChat,
-			PublicURL:            publicURL,
-			MIMEType:             mimeType,
-			SizeBytes:            sizeBytes,
-			SHA256:               &shaHex,
-			Project:              sess.project,
-			Usage:                usage,
-			IsChunked:            existingAsset.IsChunked,
-		}, newChunks)
-		if err != nil {
-			return Asset{}, fmt.Errorf("duplicate asset metadata creation failed: %w", err)
-		}
-		return asset, nil
-	}
-
-	if mediaKind == "video" && mimeType == "video/mp4" {
-		if fsFile, newSize, newSHA, replaced, err := maybeFastStartMP4(tmpFile, sizeBytes); err != nil {
-			log.Printf("mp4 faststart failed, using original file: %v", err)
-		} else if replaced {
-			defer os.Remove(fsFile.Name())
-			defer fsFile.Close()
-			tmpFile = fsFile
-			sizeBytes = newSize
-			shaHex = newSHA
-		}
-	}
-
-	upReq := UploadRequest{
+	return s.finishUpload(ctx, p, UploadRequest{
 		Project:             sess.project,
 		Usage:               usage,
 		FileName:            sess.fileName,
 		DeclaredContentType: sess.declaredMIME,
+		SkipResize:          sess.SkipResize,
 		OverrideProvider:    overrideProvider,
-	}
-
-	if sizeBytes <= chunkSize {
-		return s.uploadSingle(ctx, p, tmpFile, upReq, mimeType, sizeBytes, shaHex)
-	}
-	return s.uploadChunked(ctx, p, tmpFile, upReq, mimeType, sizeBytes, shaHex)
+		Prepared:            &PreparedUpload{TmpFile: tmpFile, SizeBytes: sizeBytes, SHA256: shaHex, Sniff: sniff},
+	}, mimeType, mediaKind)
 }
 
 func persistUpload(src io.Reader) (*os.File, int64, string, []byte, error) {
@@ -1694,22 +1625,23 @@ func maybeResizeCover(tmpFile *os.File, mimeType string, origSize int64) (outFil
 		return nil, mimeType, origSize, "", false, nil
 	}
 
-	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-		return nil, mimeType, origSize, "", false, fmt.Errorf("seek cover file: %w", err)
+	src := io.NewSectionReader(tmpFile, 0, origSize)
+	cfg, err := DecodeImageConfig(src)
+	if errors.Is(err, ErrFileTooLarge) {
+		return nil, mimeType, origSize, "", false, err
 	}
-	origBytes, err := io.ReadAll(io.LimitReader(tmpFile, maxImageSizeBytes+1))
-	if err != nil {
-		return nil, mimeType, origSize, "", false, fmt.Errorf("read cover file: %w", err)
-	}
-	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-		return nil, mimeType, origSize, "", false, fmt.Errorf("rewind cover file: %w", err)
-	}
-
-	if mimeType == "image/webp" && isAnimatedWebP(origBytes) {
+	if err != nil || (cfg.Width <= coverMaxWidth && origSize <= coverCompressThresh) {
 		return nil, mimeType, origSize, "", false, nil
 	}
+	if mimeType == "image/webp" {
+		var header [4096]byte
+		n, _ := src.ReadAt(header[:], 0)
+		if isAnimatedWebP(header[:n]) {
+			return nil, mimeType, origSize, "", false, nil
+		}
+	}
 
-	img, _, err := image.Decode(bytes.NewReader(origBytes))
+	img, _, err := image.Decode(io.NewSectionReader(tmpFile, 0, origSize))
 	if err != nil {
 		return nil, mimeType, origSize, "", false, nil
 	}
@@ -1721,9 +1653,6 @@ func maybeResizeCover(tmpFile *os.File, mimeType string, origSize int64) (outFil
 	}
 
 	needResize := srcW > coverMaxWidth
-	if !needResize && origSize <= coverCompressThresh {
-		return nil, mimeType, origSize, "", false, nil
-	}
 
 	var targetImg image.Image = img
 	if needResize {

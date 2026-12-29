@@ -26,7 +26,9 @@ func retryableHTTPDo(client *http.Client, req *http.Request, maxRetries int) (*h
 		lastErr = err
 		// Only retry on transient network errors
 		if i < maxRetries {
-			time.Sleep(time.Duration(i+1) * 500 * time.Millisecond)
+			if err := waitForRetry(req.Context(), time.Duration(i+1)*500*time.Millisecond); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return nil, lastErr
@@ -126,12 +128,10 @@ func (p *WorkerProvider) Upload(ctx context.Context, in UploadInput) (UploadResu
 	reqURL := p.baseURL + "/upload"
 	const maxRetries = 4
 	var lastErr error
-
+	var delay time.Duration
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		select {
-		case <-ctx.Done():
-			return UploadResult{}, ctx.Err()
-		default:
+		if err := waitForRetry(ctx, delay); err != nil {
+			return UploadResult{}, err
 		}
 
 		var bodyReader io.Reader
@@ -162,7 +162,7 @@ func (p *WorkerProvider) Upload(ctx context.Context, in UploadInput) (UploadResu
 		resp, err := p.client.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("call Worker upload: %w", err)
-			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			delay = time.Duration(attempt+1) * 500 * time.Millisecond
 			continue
 		}
 
@@ -181,18 +181,14 @@ func (p *WorkerProvider) Upload(ctx context.Context, in UploadInput) (UploadResu
 				waitSec = errResp.RetryAfter
 			}
 			lastErr = fmt.Errorf("Worker rate limit (429): retry after %d seconds", waitSec)
-			select {
-			case <-ctx.Done():
-				return UploadResult{}, ctx.Err()
-			case <-time.After(time.Duration(waitSec)*time.Second + 200*time.Millisecond):
-			}
+			delay = time.Duration(waitSec)*time.Second + 200*time.Millisecond
 			continue
 		}
 
 		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("Worker upload status=%d body=%s", resp.StatusCode, string(b))
 			if resp.StatusCode >= 500 && attempt < maxRetries {
-				time.Sleep(time.Duration(attempt+1) * 1 * time.Second)
+				delay = time.Duration(attempt+1) * time.Second
 				continue
 			}
 			return UploadResult{}, lastErr

@@ -65,11 +65,13 @@ func main() {
 	s3Gateway.SetPrivateRules(cfg.PrivateRules)
 
 	// 组合处理器
+	restHandler := h.Handler()
+	s3Handler := s3Gateway.Handler()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/s3" || strings.HasPrefix(r.URL.Path, "/s3/") {
-			s3Gateway.Handler().ServeHTTP(w, r)
+			s3Handler.ServeHTTP(w, r)
 		} else {
-			h.Handler().ServeHTTP(w, r)
+			restHandler.ServeHTTP(w, r)
 		}
 	})
 

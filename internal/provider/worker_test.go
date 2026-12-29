@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestWorkerProviderUploadAndGetAccess(t *testing.T) {
@@ -88,4 +93,54 @@ func TestWorkerProviderUploadAndGetAccess(t *testing.T) {
 			t.Fatalf("expected Authorization header %q, got %q", "Bearer "+testToken, got)
 		}
 	})
+}
+
+type failingTransport struct {
+	status int
+	calls  int
+}
+
+func (tr *failingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls++
+	if req.Body != nil {
+		req.Body.Close()
+	}
+	if tr.status == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &http.Response{StatusCode: tr.status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+}
+
+func TestUploadRetryCancellation(t *testing.T) {
+	for _, status := range []int{0, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		for _, name := range []string{"tg", "worker"} {
+			t.Run(fmt.Sprintf("%s/%d", name, status), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					tr := &failingTransport{status: status}
+					client := &http.Client{Transport: tr}
+					var p StorageProvider = &TelegramProvider{client: client, botToken: "123:dummy"}
+					if name == "worker" {
+						p = &WorkerProvider{client: client, baseURL: "https://worker.test"}
+					}
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					start := time.Now()
+					time.AfterFunc(10*time.Millisecond, cancel)
+					_, err := p.Upload(ctx, UploadInput{FileName: "a.txt", Reader: strings.NewReader("abc")})
+					if !errors.Is(err, context.Canceled) || time.Since(start) != 10*time.Millisecond || tr.calls != 1 {
+						t.Fatalf("err=%v elapsed=%v requests=%d", err, time.Since(start), tr.calls)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestTelegramAccessErrorHidesBotToken(t *testing.T) {
+	p := NewTelegramProvider("123:secret", "", 0)
+	p.client.Transport = &failingTransport{}
+	_, err := p.GetAccess(context.Background(), "id", nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "123:secret") {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }

@@ -4,17 +4,37 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"sync"
 	"time"
 )
 
 const telegramAccessCacheTTL = 45 * time.Minute
+
+var credentialPattern = regexp.MustCompile(`(?i)(api\.telegram\.org/(?:file/)?bot|bearer\s+)[^\s"']+`)
+
+// RedactCredentials removes credentials from upstream URLs and authorization headers in diagnostics.
+func RedactCredentials(message string) string {
+	return credentialPattern.ReplaceAllString(message, "${1}[redacted]")
+}
+
+// The URL in net/http errors includes the bot token. Keep the underlying cause for errors.Is.
+func telegramRequestError(err error) error {
+	if e, ok := err.(*url.Error); ok {
+		err = e.Err
+	}
+	if msg := RedactCredentials(err.Error()); msg != err.Error() {
+		return errors.New(msg)
+	}
+	return err
+}
 
 type cachedTelegramAccess struct {
 	url       string
@@ -121,12 +141,10 @@ func (p *TelegramProvider) Upload(ctx context.Context, in UploadInput) (UploadRe
 
 	const maxRetries = 4
 	var lastErr error
-
+	var delay time.Duration
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		select {
-		case <-ctx.Done():
-			return UploadResult{}, ctx.Err()
-		default:
+		if err := waitForRetry(ctx, delay); err != nil {
+			return UploadResult{}, err
 		}
 
 		var bodyReader io.Reader
@@ -148,15 +166,15 @@ func (p *TelegramProvider) Upload(ctx context.Context, in UploadInput) (UploadRe
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bodyReader)
 		if err != nil {
-			return UploadResult{}, fmt.Errorf("build sendDocument request: %w", err)
+			return UploadResult{}, fmt.Errorf("build sendDocument request: %w", telegramRequestError(err))
 		}
 		req.Header.Set("Content-Type", contentType)
 		req.ContentLength = contentLen
 
 		resp, err := p.client.Do(req)
 		if err != nil {
-			lastErr = fmt.Errorf("call sendDocument: %w", err)
-			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			lastErr = fmt.Errorf("call sendDocument: %w", telegramRequestError(err))
+			delay = time.Duration(attempt+1) * 500 * time.Millisecond
 			continue
 		}
 
@@ -171,18 +189,14 @@ func (p *TelegramProvider) Upload(ctx context.Context, in UploadInput) (UploadRe
 				waitSec = tgErr.Parameters.RetryAfter
 			}
 			lastErr = fmt.Errorf("telegram rate limit (429): retry after %d seconds", waitSec)
-			select {
-			case <-ctx.Done():
-				return UploadResult{}, ctx.Err()
-			case <-time.After(time.Duration(waitSec)*time.Second + 200*time.Millisecond):
-			}
+			delay = time.Duration(waitSec)*time.Second + 200*time.Millisecond
 			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("sendDocument status=%d body=%s", resp.StatusCode, string(b))
+			lastErr = fmt.Errorf("sendDocument status=%d body=%s", resp.StatusCode, RedactCredentials(string(b)))
 			if resp.StatusCode >= 500 && attempt < maxRetries {
-				time.Sleep(time.Duration(attempt+1) * 1 * time.Second)
+				delay = time.Duration(attempt+1) * time.Second
 				continue
 			}
 			return UploadResult{}, lastErr
@@ -193,7 +207,7 @@ func (p *TelegramProvider) Upload(ctx context.Context, in UploadInput) (UploadRe
 			return UploadResult{}, fmt.Errorf("decode sendDocument response: %w", err)
 		}
 		if !result.OK || result.Result.Document.FileID == "" {
-			return UploadResult{}, fmt.Errorf("sendDocument failed: %s", result.Description)
+			return UploadResult{}, fmt.Errorf("sendDocument failed: %s", RedactCredentials(result.Description))
 		}
 
 		chat := p.chatID
@@ -227,18 +241,18 @@ func (p *TelegramProvider) GetAccess(ctx context.Context, providerFileID string,
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return AccessResult{}, fmt.Errorf("build getFile request: %w", err)
+		return AccessResult{}, fmt.Errorf("build getFile request: %w", telegramRequestError(err))
 	}
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return AccessResult{}, fmt.Errorf("call getFile: %w", err)
+		return AccessResult{}, fmt.Errorf("call getFile: %w", telegramRequestError(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return AccessResult{}, fmt.Errorf("getFile status=%d body=%s", resp.StatusCode, string(b))
+		return AccessResult{}, fmt.Errorf("getFile status=%d body=%s", resp.StatusCode, RedactCredentials(string(b)))
 	}
 
 	var result getFileResponse
@@ -246,7 +260,7 @@ func (p *TelegramProvider) GetAccess(ctx context.Context, providerFileID string,
 		return AccessResult{}, fmt.Errorf("decode getFile response: %w", err)
 	}
 	if !result.OK || result.Result.FilePath == "" {
-		return AccessResult{}, fmt.Errorf("getFile failed: %s", result.Description)
+		return AccessResult{}, fmt.Errorf("getFile failed: %s", RedactCredentials(result.Description))
 	}
 
 	resolvedURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", p.botToken, path.Clean(result.Result.FilePath))

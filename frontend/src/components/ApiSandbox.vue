@@ -45,7 +45,7 @@ const sbAutoWebp = ref(true)
 const sbNoResize = ref(false)
 const sbExtractSource = ref('')
 const sbExtractClips = ref('')
-const sbExtractTimestamps = ref('0')
+const sbExtractTimestamps = ref('')
 const sbExtractPreset = ref('standard')
 const sbExtractPreview = ref(true)
 const sbExtractProject = ref('')
@@ -294,7 +294,7 @@ const statusPillText = ref('')
 const statusPillStyle = ref({ background: '', color: '' })
 const responseBody = ref('等待发送请求，联调数据将在此实时高亮渲染...')
 const apiLoading = ref(false)
-const extractionImages = ref<{ url: string; label: string }[]>([])
+const extractionImages = ref<{ url: string; label: string; recommended: boolean }[]>([])
 const isExtraction = computed(() => selectedApi.value === 'extract_clips' || selectedApi.value === 'extract_frames')
 
 const extractionRequest = computed(() => {
@@ -320,7 +320,7 @@ const extractionRequest = computed(() => {
     )) error ||= '最多填写 6 个片段，每行是起止秒数，时长须为 0.5–8 秒'
     body.preset = sbExtractPreset.value
     if (ranges.length) body.clips = ranges.map(([start_sec, end_sec]) => ({ start_sec, end_sec }))
-  } else {
+  } else if (sbExtractTimestamps.value.trim()) {
     const values = sbExtractTimestamps.value.trim().split(/[\s,，]+/).filter(Boolean).map(Number)
     if (!values.length || values.length > 12 || values.some(value => !Number.isFinite(value) || value < 0)) {
       error ||= '请填写 1–12 个非负时间点，单位为秒'
@@ -437,8 +437,8 @@ const generatedCurl = computed(() => {
     method = 'POST'
     headers['Content-Type'] = 'application/json'
     bodyStr = JSON.stringify({
-      worker_url: sbWorkerUrl.value.trim(),
-      worker_token: sbWorkerToken.value.trim() ? '<WORKER_AUTH_TOKEN>' : ''
+      url: sbWorkerUrl.value.trim(),
+      token: sbWorkerToken.value.trim() ? '<WORKER_AUTH_TOKEN>' : ''
     })
   } else if (selectedApi.value === 'telegram_chats') {
     path = '/api/v1/provider/telegram/chat-ids'
@@ -569,8 +569,8 @@ async function runSandboxApi() {
         method: 'POST',
         headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
         body: JSON.stringify({
-          worker_url: sbWorkerUrl.value.trim(),
-          worker_token: sbWorkerToken.value.trim()
+          url: sbWorkerUrl.value.trim(),
+          token: sbWorkerToken.value.trim()
         })
       }
     } else if (selectedApi.value === 'telegram_chats') {
@@ -708,9 +708,9 @@ async function runSandboxApi() {
       const jsonVal = await response.json()
       if (fetchUrl.startsWith('/api/v1/media/extract-') && response.ok) {
         const items = jsonVal.clips ?? jsonVal.frames
-        extractionImages.value = Array.isArray(items) ? items.flatMap((item: { url?: string }, index: number) =>
+        extractionImages.value = Array.isArray(items) ? items.flatMap((item: { url?: string; is_golden?: boolean }, index: number) =>
           typeof item?.url === 'string' && /^data:image\/(webp|jpeg);base64,/i.test(item.url)
-            ? [{ url: item.url, label: `结果 ${index + 1}` }]
+            ? [{ url: item.url, label: `结果 ${index + 1}`, recommended: item.is_golden === true }]
             : []
         ) : []
       }
@@ -913,10 +913,11 @@ async function runS3Test(target: 'buckets' | 'objects') {
               </div>
             </template>
             <div v-else class="form-field">
-              <label for="extract-frames">抽帧时间点（秒）</label>
+              <label for="extract-frames">抽帧时间点（秒，选填，最多 12 个）</label>
               <div class="input-wrapper">
                 <input id="extract-frames" v-model="sbExtractTimestamps" placeholder="例如 0, 1.5, 3" />
               </div>
+              <small>留空时自动抽取 5 帧，并标记推荐封面。</small>
             </div>
             <div class="form-field">
               <label class="sandbox-check">
@@ -943,13 +944,13 @@ async function runS3Test(target: 'buckets' | 'objects') {
           <!-- POST /provider/worker/verify parameter -->
           <div v-else-if="selectedApi === 'worker_verify'">
             <div class="form-field">
-              <label>Worker 节点地址 (worker_url)</label>
+              <label>Worker 节点地址 (url)</label>
               <div class="input-wrapper">
                 <input v-model="sbWorkerUrl" type="text" placeholder="https://xxx.workers.dev" />
               </div>
             </div>
             <div class="form-field">
-              <label>Worker 访问密钥 (worker_token)</label>
+              <label>Worker 访问密钥 (token)</label>
               <div class="input-wrapper">
                 <input v-model="sbWorkerToken" type="password" placeholder="CF Worker 环境变量配置的 Token" />
               </div>
@@ -1041,7 +1042,10 @@ async function runS3Test(target: 'buckets' | 'objects') {
 
         <div class="console-output font-mono" id="sandboxOutput" style="background: #06090d; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 16px; min-height: 280px; max-height: 480px; overflow-y: auto; color: #7ee787;">{{ responseBody }}</div>
         <div v-if="extractionImages.length" class="extraction-previews">
-          <img v-for="(image, index) in extractionImages" :key="index" :src="image.url" :alt="image.label" />
+          <figure v-for="(image, index) in extractionImages" :key="index">
+            <img :src="image.url" :alt="image.label" />
+            <figcaption v-if="image.recommended">推荐封面</figcaption>
+          </figure>
         </div>
       </div>
     </div>
@@ -1162,6 +1166,11 @@ async function runS3Test(target: 'buckets' | 'objects') {
   flex-wrap: wrap;
   gap: 12px;
   margin-top: 16px;
+}
+
+.extraction-previews figure {
+  margin: 0;
+  text-align: center;
 }
 
 .extraction-previews img {

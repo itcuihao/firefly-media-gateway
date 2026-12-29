@@ -1,7 +1,12 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -587,5 +592,142 @@ func TestCORSAndStreamingHeaders(t *testing.T) {
 	}
 	if !strings.Contains(authRR.Body.String(), `"authenticated":true`) {
 		t.Errorf("expected authenticated: true in response, got %s", authRR.Body.String())
+	}
+}
+
+func TestSessionCoverResizeBeforeDedup(t *testing.T) {
+	backend := newMemoryProvider()
+	srv := newMediaTestServer(t, backend)
+	handler := srv.Handler()
+	original := coverFixture(t, color.White)
+	rawHash := fmt.Sprintf("%x", sha256.Sum256(original))
+	post := func(path string, body io.Reader, status int, out any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload/"+path, body)
+		req.Header.Set("Authorization", "Bearer test-token")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != status || (out != nil && json.Unmarshal(w.Body.Bytes(), out) != nil) {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	upload := func(options string) media.Asset {
+		t.Helper()
+		body := fmt.Sprintf(`{"fileName":"cover.png","usage":"cover","sizeBytes":%d%s}`, len(original), options)
+		var session media.InitUploadOutput
+		post("init", strings.NewReader(body), http.StatusOK, &session)
+		if session.UploadID == "" {
+			t.Fatal("unexpected deduplication before resizing")
+		}
+		post(session.UploadID+"/chunk?index=0", bytes.NewReader(original), http.StatusOK, nil)
+		var asset media.Asset
+		post(session.UploadID+"/complete", nil, http.StatusCreated, &asset)
+		return asset
+	}
+	for _, flag := range []string{"no_resize", "skipResize"} {
+		raw := upload(fmt.Sprintf(`,"%s":true`, flag))
+		if raw.SHA256 == nil || *raw.SHA256 != rawHash || raw.MIMEType != "image/png" || raw.SizeBytes != int64(len(original)) {
+			t.Fatalf("%s not honored: %+v", flag, raw)
+		}
+	}
+	// The original is already stored. Its SHA must only verify the session, not bypass resizing.
+	resized := upload(fmt.Sprintf(`,"sha256":%q`, rawHash))
+	direct, err := srv.svc.Upload(context.Background(), media.UploadRequest{FileName: "cover.png", Reader: bytes.NewReader(original)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := backend.files[direct.ProviderFileID]
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width != 720 || resized.MIMEType != "image/jpeg" || resized.SizeBytes != int64(len(data)) ||
+		resized.SHA256 == nil || *resized.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) || len(backend.files) != 2 {
+		t.Fatalf("cover mismatch: %+v, width=%d objects=%d err=%v", resized, cfg.Width, len(backend.files), err)
+	}
+}
+
+type unavailableProvider struct {
+	mockProvider
+	calls atomic.Int32
+}
+
+func (p *unavailableProvider) GetAccess(context.Context, string, *string) (provider.AccessResult, error) {
+	p.calls.Add(1)
+	return provider.AccessResult{}, errors.New("origin unavailable")
+}
+
+func TestCachedMediaWithoutProviderAccess(t *testing.T) {
+	const original = "cached original"
+	const webp = "cached WebP"
+	repo := &mockRepository{asset: media.Asset{
+		ID: "local", Status: media.StatusActive, Provider: "mock", MIMEType: "image/png", SizeBytes: int64(len(original)),
+	}}
+	p := &unavailableProvider{}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": p}, "mock", "")
+	cache, err := NewDiskCache(t.TempDir(), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{svc: svc, diskCache: cache, logger: log.New(io.Discard, "", 0)}
+	handler := srv.Handler()
+	check := func(method, accept, etag, byteRange string, status int, body string) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/media/local", nil)
+		req.Header.Set("Accept", accept)
+		req.Header.Set("If-None-Match", etag)
+		req.Header.Set("Range", byteRange)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != status || w.Body.String() != body || p.calls.Load() != 0 {
+			t.Fatalf("%s %s: status=%d body=%q provider calls=%d", method, accept, w.Code, w.Body.String(), p.calls.Load())
+		}
+	}
+	check("HEAD", "", "", "", 200, "")
+	check("GET", "", `"local"`, "", 304, "")
+	if err := os.WriteFile(cache.WebPPath("local"), []byte(webp), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "image/webp", "", "", 200, webp)
+	check("HEAD", "image/webp", "", "", 200, "")
+	check("HEAD", "image/webp", `"webp-local"`, "", 304, "")
+	if _, err := cache.PutFile("local.bin", strings.NewReader(original)); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "", "", "", 200, original)
+	check("HEAD", "", "", "", 200, "")
+	check("GET", "", "", "bytes=0-5", 206, "cached")
+}
+
+func TestChunkedStreamRejectsInvalidMetadataBeforeHeaders(t *testing.T) {
+	srv := &Server{}
+	for _, info := range []media.StreamInfo{
+		{TotalBytes: 10, ChunkCount: 1},
+		{TotalBytes: 10, ResolveChunk: func(context.Context, int) (string, map[string]string, error) {
+			t.Fatal("unexpected chunk resolution")
+			return "", nil, nil
+		}},
+	} {
+		for _, byteRange := range []string{"", "bytes=0-2"} {
+			req := httptest.NewRequest(http.MethodGet, "/media/bad", nil)
+			req.Header.Set("Range", byteRange)
+			w := httptest.NewRecorder()
+			srv.proxyChunkedMedia(w, req, info, "bad", "public")
+			if w.Code != http.StatusInternalServerError || w.Header().Get("Content-Range") != "" {
+				t.Fatalf("invalid chunk metadata: %d %v", w.Code, w.Header())
+			}
+		}
+	}
+}
+
+func TestLogsRedactCredentials(t *testing.T) {
+	var logs bytes.Buffer
+	srv := &Server{logger: log.New(&logs, "", 0), authToken: "expected"}
+	req := httptest.NewRequest("GET", "/api/v1/auth/verify?token_sig=private-signature", nil)
+	req.Header.Set("Authorization", "Bearer secret-header")
+	srv.Handler().ServeHTTP(httptest.NewRecorder(), req)
+	srv.writeError(httptest.NewRecorder(), req, 502, "upstream error", errors.New(
+		"GET https://api.telegram.org/file/bot123:secret-file/image.jpg https://api.telegram.org/bot234:secret-api/getFile Bearer echoed/secret-echo"))
+	for _, value := range []string{"secre", "private-signature", "123:", "234:"} {
+		if strings.Contains(logs.String(), value) {
+			t.Fatalf("credential leaked in logs: %s", logs.String())
+		}
 	}
 }
