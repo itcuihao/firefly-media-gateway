@@ -32,9 +32,16 @@ echo
 log "正在配置环境变量 (.env)..."
 
 # 1. Access Token
-echo -n "1. 设置网关 Access Token (Bearer 鉴权令牌，默认 firefly): "
+echo -n "1. 设置网关 Access Token (Bearer 鉴权令牌，留空则随机生成): "
 read -r GATEWAY_TOKEN
-GATEWAY_TOKEN="${GATEWAY_TOKEN:-firefly}"
+if [ -z "$GATEWAY_TOKEN" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+        GATEWAY_TOKEN="$(openssl rand -hex 24)"
+    else
+        GATEWAY_TOKEN="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    log "已生成随机 Access Token: ${GATEWAY_TOKEN}"
+fi
 
 # 2. Storage Mode
 echo -n "2. 选择存储模式 [proxy (通过 CF Worker) / direct (直连 TG)] (默认 proxy): "

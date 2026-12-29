@@ -253,3 +253,129 @@ func TestSQLiteRepositoryGetStatsAndAllowedProjects(t *testing.T) {
 		t.Errorf("expected [default, test-project], got %v", projs)
 	}
 }
+
+func TestSQLiteRepositoryPrivateRulesAndTx(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	if err := EnsureSQLiteSchema(ctx, db); err != nil {
+		t.Fatalf("ensure schema: %v", err)
+	}
+	repo := NewSQLiteRepository(db)
+
+	_, err = repo.Create(ctx, media.CreateAssetInput{
+		ID:        "pub-1",
+		Provider:  "tg",
+		PublicURL: "/media/pub-1.jpg",
+		MIMEType:  "image/jpeg",
+		SizeBytes: 1000,
+		Project:   "public",
+		Usage:     "cover",
+	})
+	if err != nil {
+		t.Fatalf("create pub-1: %v", err)
+	}
+	_, err = repo.Create(ctx, media.CreateAssetInput{
+		ID:        "priv-proj",
+		Provider:  "tg",
+		PublicURL: "/media/priv-proj.jpg",
+		MIMEType:  "image/jpeg",
+		SizeBytes: 2000,
+		Project:   "secret-p",
+		Usage:     "cover",
+	})
+	if err != nil {
+		t.Fatalf("create priv-proj: %v", err)
+	}
+	_, err = repo.Create(ctx, media.CreateAssetInput{
+		ID:        "priv-usage",
+		Provider:  "tg",
+		PublicURL: "/media/priv-usage.jpg",
+		MIMEType:  "image/jpeg",
+		SizeBytes: 3000,
+		Project:   "public",
+		Usage:     "secret-u",
+	})
+	if err != nil {
+		t.Fatalf("create priv-usage: %v", err)
+	}
+
+	filter := media.ListFilter{
+		Status:       "active",
+		OnlyPublic:   true,
+		PrivateRules: []string{"secret-p", "secret-u"},
+	}
+
+	items, err := repo.List(ctx, filter)
+	if err != nil {
+		t.Fatalf("List with specific PrivateRules failed: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "pub-1" {
+		t.Fatalf("expected only pub-1, got %+v", items)
+	}
+
+	cnt, err := repo.Count(ctx, filter)
+	if err != nil {
+		t.Fatalf("Count with specific PrivateRules failed: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("expected count 1, got %d", cnt)
+	}
+
+	stats, err := repo.GetStats(ctx, filter)
+	if err != nil {
+		t.Fatalf("GetStats with specific PrivateRules failed: %v", err)
+	}
+	if stats.TotalCount != 1 || stats.TotalBytes != 1000 {
+		t.Fatalf("expected 1 asset / 1000 bytes, got %d / %d", stats.TotalCount, stats.TotalBytes)
+	}
+
+	// Verify atomic CreateAssetWithChunks rollback when duplicate chunk index fails
+	_, err = repo.CreateAssetWithChunks(ctx, media.CreateAssetInput{
+		ID:        "broken-tx",
+		Provider:  "tg",
+		PublicURL: "/media/broken-tx.mp4",
+		MIMEType:  "video/mp4",
+		SizeBytes: 4096,
+		Project:   "public",
+		Usage:     "scene",
+		IsChunked: true,
+	}, []media.Chunk{
+		{ChunkIndex: 0, ChunkFileID: "c0"},
+		{ChunkIndex: 0, ChunkFileID: "c0-dup"},
+	})
+	if err == nil {
+		t.Fatalf("expected duplicate chunk index error")
+	}
+	if _, getErr := repo.GetByID(ctx, "broken-tx"); getErr != media.ErrNotFound {
+		t.Fatalf("expected rolled-back asset not found, got err=%v", getErr)
+	}
+
+	// Verify valid CreateAssetWithChunks + DeleteAssetWithChunks
+	_, err = repo.CreateAssetWithChunks(ctx, media.CreateAssetInput{
+		ID:        "ok-tx",
+		Provider:  "tg",
+		PublicURL: "/media/ok-tx.mp4",
+		MIMEType:  "video/mp4",
+		SizeBytes: 4096,
+		Project:   "public",
+		Usage:     "scene",
+		IsChunked: true,
+	}, []media.Chunk{
+		{ChunkIndex: 0, ChunkFileID: "c0"},
+		{ChunkIndex: 1, ChunkFileID: "c1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAssetWithChunks failed: %v", err)
+	}
+	if del, err := repo.DeleteAssetWithChunks(ctx, "ok-tx"); err != nil || del.Status != media.StatusDeleted {
+		t.Fatalf("DeleteAssetWithChunks failed: del=%+v err=%v", del, err)
+	}
+	if chunks, err := repo.GetChunks(ctx, "ok-tx"); err != nil || len(chunks) != 0 {
+		t.Fatalf("expected 0 chunks after DeleteAssetWithChunks, got %+v err=%v", chunks, err)
+	}
+}

@@ -73,6 +73,12 @@ func (r *mockRepository) GetChunks(ctx context.Context, assetID string) ([]media
 func (r *mockRepository) DeleteChunks(ctx context.Context, assetID string) error {
 	return nil
 }
+func (r *mockRepository) CreateAssetWithChunks(ctx context.Context, input media.CreateAssetInput, chunks []media.Chunk) (media.Asset, error) {
+	return r.Create(ctx, input)
+}
+func (r *mockRepository) DeleteAssetWithChunks(ctx context.Context, id string) (media.Asset, error) {
+	return r.MarkDeleted(ctx, id)
+}
 
 type mockProvider struct {
 	url string

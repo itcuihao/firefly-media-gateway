@@ -34,6 +34,8 @@ A self-hosted media storage gateway that uses Telegram as unlimited storage back
 
 提取接口需要 Bearer Token。使用 `media_id` 或本图库的 `source_url` 指定视频。抽帧传入 `timestamps`（最多 12 个，单位为秒），抽片可传入 `clips`（最多 6 个，每段提供 `start_sec` 和 `end_sec`，时长 0.5–8 秒）。`preview_only: true` 返回内嵌图片供预览，设为 `false` 会保存结果。后台 API 沙盒默认仅预览。
 
+抽帧的 `timestamps` 可省略或传空数组；此时服务端按视频时长的 15%、30%、50%、70%、85% 自动抽取，30% 帧标记为推荐封面。传入的时间点会限制在视频末尾前 0.1 秒内。响应同时返回视频的 `duration_sec`、`width`、`height` 元数据，调用方无需再下载源视频探测。
+
 普通 multipart 上传可在查询参数或表单中传入 `no_resize=true`，跳过 `usage=cover` 的服务端封面缩放。API 沙盒的「保留原图」也会关闭浏览器端 WebP 转换。
 
 ### S3 兼容 API

@@ -190,6 +190,24 @@ func (r *fakeRepository) DeleteChunks(_ context.Context, assetID string) error {
 	return nil
 }
 
+func (r *fakeRepository) CreateAssetWithChunks(ctx context.Context, input CreateAssetInput, chunks []Chunk) (Asset, error) {
+	asset, err := r.Create(ctx, input)
+	if err != nil {
+		return Asset{}, err
+	}
+	if len(chunks) > 0 {
+		if err := r.SaveChunks(ctx, asset.ID, chunks); err != nil {
+			return Asset{}, err
+		}
+	}
+	return asset, nil
+}
+
+func (r *fakeRepository) DeleteAssetWithChunks(ctx context.Context, id string) (Asset, error) {
+	_ = r.DeleteChunks(ctx, id)
+	return r.MarkDeleted(ctx, id)
+}
+
 func (r *fakeRepository) GetActiveBySHA256(_ context.Context, sha string) (Asset, error) {
 	if r.activeBySHA256Err != nil {
 		return Asset{}, r.activeBySHA256Err

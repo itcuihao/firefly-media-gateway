@@ -187,6 +187,19 @@ func TestS3PutGetHeadDeleteObject(t *testing.T) {
 	handler := gw.Handler()
 	pngData := createTestPNG()
 
+	origTransport := http.DefaultTransport
+	defer func() { http.DefaultTransport = origTransport }()
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "mock-storage.internal" {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"image/png"}, "Content-Length": {fmt.Sprintf("%d", len(pngData))}},
+				Body:       io.NopCloser(bytes.NewReader(pngData)),
+			}, nil
+		}
+		return origTransport.RoundTrip(req)
+	})
+
 	// 1. PUT 1-part key: sample.png
 	req := httptest.NewRequest(http.MethodPut, "/s3/mybucket/sample.png", bytes.NewBuffer(pngData))
 	req.Header.Set("Content-Type", "image/png")
@@ -220,12 +233,15 @@ func TestS3PutGetHeadDeleteObject(t *testing.T) {
 		t.Errorf("expected Content-Type image/png, got %s", rec.Header().Get("Content-Type"))
 	}
 
-	// 4. GET Object by key without ?asset_id= (should redirect to access URL)
+	// 4. GET Object by key without ?asset_id= (must proxy-stream 200, never redirect to raw provider URL)
 	req = httptest.NewRequest(http.MethodGet, "/s3/mybucket/sample.png", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTemporaryRedirect && rec.Code != http.StatusFound {
-		t.Errorf("GET /s3/mybucket/sample.png expected 307 or 302 redirect, got %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /s3/mybucket/sample.png expected 200 proxy stream, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Location") != "" {
+		t.Errorf("GET must not leak upstream Location header, got %q", rec.Header().Get("Location"))
 	}
 
 	// 5. GET /s3/mybucket (ListObjects)
@@ -261,27 +277,94 @@ func TestS3MultipartUpload(t *testing.T) {
 	gw, _ := setupTestGateway(t, "")
 	handler := gw.Handler()
 
-	// 1. POST ?uploads (InitiateMultipartUpload)
-	req := httptest.NewRequest(http.MethodPost, "/s3/mybucket/bigfile.mp4?uploads", nil)
+	cases := []struct {
+		name   string
+		method string
+		target string
+	}{
+		{"InitiateMultipartUpload", http.MethodPost, "/s3/mybucket/bigfile.mp4?uploads"},
+		{"UploadPart", http.MethodPut, "/s3/mybucket/bigfile.mp4?partNumber=1&uploadId=upload-12345"},
+		{"CompleteMultipartUpload", http.MethodPost, "/s3/mybucket/bigfile.mp4?uploadId=upload-12345"},
+		{"AbortMultipartUpload", http.MethodDelete, "/s3/mybucket/bigfile.mp4?uploadId=upload-12345"},
+		{"ListParts", http.MethodGet, "/s3/mybucket/bigfile.mp4?uploadId=upload-12345"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotImplemented {
+				t.Fatalf("%s %s expected 501 NotImplemented, got %d: %s", tc.method, tc.target, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "<Code>NotImplemented</Code>") {
+				t.Errorf("%s expected NotImplemented XML body, got: %s", tc.name, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestS3OverwriteAndPrivateRules(t *testing.T) {
+	gw, _ := setupTestGateway(t, "secret-token")
+	gw.SetPrivateRules([]string{"private-proj"})
+	handler := gw.Handler()
+	png1 := createTestPNG()
+	png2 := createTestPNG()
+	png2[len(png2)-1] ^= 0x00 // keep valid PNG while using distinct request
+
+	// Upload private object with auth
+	req := httptest.NewRequest(http.MethodPut, "/s3/mybucket/private-proj/cover/secret.png", bytes.NewBuffer(png1))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("Content-Type", "image/png")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("POST ?uploads expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("PUT private object failed: %d %s", rec.Code, rec.Body.String())
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "<InitiateMultipartUploadResult") || !strings.Contains(body, "<UploadId>") {
-		t.Errorf("unexpected InitiateMultipartUpload response: %s", body)
-	}
+	v1 := rec.Header().Get("x-amz-version-id")
 
-	// 2. POST ?uploadId=xxx (CompleteMultipartUpload)
-	req = httptest.NewRequest(http.MethodPost, "/s3/mybucket/bigfile.mp4?uploadId=upload-12345", nil)
+	// Overwrite same key with auth -> must assign new version ID and stay readable
+	req = httptest.NewRequest(http.MethodPut, "/s3/mybucket/private-proj/cover/secret.png", bytes.NewBuffer(png2))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("Content-Type", "image/png")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("POST ?uploadId expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("overwrite PUT failed: %d %s", rec.Code, rec.Body.String())
 	}
-	body = rec.Body.String()
-	if !strings.Contains(body, "<CompleteMultipartUploadResult") {
-		t.Errorf("unexpected CompleteMultipartUpload response: %s", body)
+	v2 := rec.Header().Get("x-amz-version-id")
+	if v1 == v2 {
+		t.Fatalf("overwrite should allocate a new asset version ID, got same %q", v1)
 	}
+
+	// Unauthenticated HEAD & GET & List on private object must be denied/filtered
+	req = httptest.NewRequest(http.MethodHead, "/s3/mybucket/private-proj/cover/secret.png", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("unauth HEAD private object expected 403, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/s3/mybucket/private-proj/cover/secret.png", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("unauth GET private object expected 403, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/s3/mybucket", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unauth ListObjects expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "private-proj") {
+		t.Errorf("unauth ListObjects leaked private object: %s", rec.Body.String())
+	}
+}
+
+type roundTripperFunc func(req *http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
 }

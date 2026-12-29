@@ -497,7 +497,8 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	overrideProvider := s.resolveWorkerProvider(r)
+	// Public media reads must never allow client-supplied Worker URL/token overrides (prevents SSRF and token leakage).
+	var overrideProvider provider.StorageProvider
 
 	streamInfo, err := s.svc.StreamAsset(r.Context(), mediaID, overrideProvider)
 	if err != nil {
@@ -1233,8 +1234,8 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, context.Canceled):
-		// Client closed connection (context canceled). No need to return 500.
+	case errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled:
+		// Client closed connection (request context canceled). No need to return 500.
 		s.logger.Printf("[WARN]  %s %s => client closed connection (context canceled)", r.Method, r.URL.RequestURI())
 		return
 	case errors.Is(err, media.ErrNotFound):

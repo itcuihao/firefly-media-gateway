@@ -300,15 +300,25 @@ func (s *Server) handleWorkerVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	url := strings.TrimSpace(req.URL)
+	defaultURL := strings.TrimRight(strings.TrimSpace(s.workerBaseURL), "/")
+	isCustomURL := false
 	if url == "" {
 		url = s.workerBaseURL
+	} else {
+		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+			url = "https://" + url
+		}
+		if strings.TrimRight(url, "/") != defaultURL {
+			isCustomURL = true
+		}
 	}
 	url = strings.TrimSpace(url)
 	if url != "" && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		url = "https://" + url
 	}
 	token := strings.TrimSpace(req.Token)
-	if token == "" {
+	// Never leak the server's configured Worker token to an arbitrary client-supplied URL.
+	if token == "" && !isCustomURL {
 		token = s.workerAuthToken
 	}
 

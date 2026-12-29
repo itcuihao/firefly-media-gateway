@@ -26,6 +26,32 @@ import (
 	"firefly-media-gateway/internal/storage"
 )
 
+func TestResolveFrameTimestamps(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		timestamps  []float64
+		duration    float64
+		want        []float64
+		wantDefault bool
+	}{
+		{name: "default ratios", duration: 20, want: []float64{3, 6, 10, 14, 17}, wantDefault: true},
+		{name: "clamps past end", timestamps: []float64{10, 1}, duration: 10, want: []float64{9.9, 1}},
+		{name: "short default clip", duration: 0.2, want: []float64{0.03, 0.06, 0.1}, wantDefault: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, useDefaults := resolveFrameTimestamps(tc.timestamps, tc.duration)
+			if useDefaults != tc.wantDefault || len(got) != len(tc.want) {
+				t.Fatalf("timestamps=%v defaults=%t, want %v defaults=%t", got, useDefaults, tc.want, tc.wantDefault)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("timestamps[%d]=%v, want %v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestExtractDestinationPreservesPrivacy(t *testing.T) {
 	srv := &Server{privateRules: []string{"scene", "private"}}
 	cases := []struct {
@@ -82,9 +108,9 @@ func TestExtractVideoFromFileAndLoopback(t *testing.T) {
 	defer origin.Close()
 
 	ctx := context.Background()
-	duration, err := probeVideoDuration(ctx, source, "")
-	if err != nil || duration < 1.9 {
-		t.Fatalf("probe local fixture: duration=%v, err=%v", duration, err)
+	metadata, err := probeVideoMetadata(ctx, source, "")
+	if err != nil || metadata.DurationSec < 1.9 || metadata.Width != 320 || metadata.Height != 180 {
+		t.Fatalf("probe local fixture: metadata=%+v, err=%v", metadata, err)
 	}
 	clip := filepath.Join(dir, "clip.webp")
 	if err := runFFmpegExtractClip(ctx, source, "", 0.25, 0.75, clipEncodeParams{FPS: 8, Width: 240, Quality: 65}, clip); err != nil {

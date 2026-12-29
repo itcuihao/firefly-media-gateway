@@ -30,9 +30,10 @@ const (
 	minImageSizeBytes int64 = 100                // 100 bytes minimum to reject 1x1 transparent dummy PNGs (e.g. 67B) and empty files
 	maxImageSizeBytes int64 = 10 * 1024 * 1024   // 10MB for images
 	maxVideoSizeBytes int64 = 2000 * 1024 * 1024 // 2GB limit for videos
-	maxAudioSizeBytes int64 = 50 * 1024 * 1024   // 50MB for audio
-	maxFileSizeBytes  int64 = 500 * 1024 * 1024  // 500MB for generic files
-	chunkSize         int64 = 15 * 1024 * 1024   // 15MB per chunk (under Telegram download limit of 20MB)
+	maxAudioSizeBytes        int64 = 50 * 1024 * 1024  // 50MB for audio
+	maxFileSizeBytes         int64 = 500 * 1024 * 1024 // 500MB for generic files
+	chunkSize                int64 = 15 * 1024 * 1024  // 15MB per chunk (under Telegram download limit of 20MB)
+	maxFastStartMP4SizeBytes int64 = 32 * 1024 * 1024  // Skip in-memory qt-faststart above 32MB to avoid OOM
 
 	accessCacheTTL   = 45 * time.Minute
 	metaCacheTTL     = 15 * time.Minute
@@ -61,12 +62,14 @@ type uploadSession struct {
 	usage          string
 	fileName       string
 	declaredMIME   string
+	expectedSHA256 string
 	sizeBytes      int64
 	totalChunks    int
 	tmpFile        *os.File
 	sniff          []byte
 	singleChunkSHA string
 	received       map[int]bool
+	completing     bool
 	createdAt      time.Time
 }
 
@@ -292,8 +295,23 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Asset, error) 
 		ext := extByMIME(mimeType)
 		publicURL := fmt.Sprintf("/media/%s%s", assetID, ext)
 
-		// Create metadata entry pointing to the same provider resources
-		asset, err := s.repo.Create(ctx, CreateAssetInput{
+		// Create metadata (and replicated chunk records if chunked) atomically
+		var newChunks []Chunk
+		if existingAsset.IsChunked {
+			chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
+			if err != nil {
+				return Asset{}, fmt.Errorf("duplicate asset get chunks failed: %w", err)
+			}
+			newChunks = make([]Chunk, len(chunks))
+			for i, c := range chunks {
+				newChunks[i] = Chunk{
+					AssetID:     assetID,
+					ChunkIndex:  c.ChunkIndex,
+					ChunkFileID: c.ChunkFileID,
+				}
+			}
+		}
+		asset, err := s.repo.CreateAssetWithChunks(ctx, CreateAssetInput{
 			ID:                   assetID,
 			Provider:             existingAsset.Provider,
 			ProviderFileID:       existingAsset.ProviderFileID,
@@ -305,44 +323,24 @@ func (s *Service) Upload(ctx context.Context, req UploadRequest) (Asset, error) 
 			Project:              strings.TrimSpace(req.Project),
 			Usage:                req.Usage,
 			IsChunked:            existingAsset.IsChunked,
-		})
+		}, newChunks)
 		if err != nil {
 			return Asset{}, fmt.Errorf("duplicate asset metadata creation failed: %w", err)
-		}
-
-		// If chunked, replicate the chunk records
-		if existingAsset.IsChunked {
-			chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
-			if err != nil {
-				return Asset{}, fmt.Errorf("duplicate asset get chunks failed: %w", err)
-			}
-			newChunks := make([]Chunk, len(chunks))
-			for i, c := range chunks {
-				newChunks[i] = Chunk{
-					AssetID:     assetID,
-					ChunkIndex:  c.ChunkIndex,
-					ChunkFileID: c.ChunkFileID,
-				}
-			}
-			if err := s.repo.SaveChunks(ctx, assetID, newChunks); err != nil {
-				return Asset{}, fmt.Errorf("duplicate asset save chunks failed: %w", err)
-			}
 		}
 
 		return asset, nil
 	}
 
-	// Apply MP4 faststart (move moov atom to file head) for streaming playback
+	// Apply MP4 faststart (move moov atom to file head) only within safe memory budget
 	if mediaKind == "video" && mimeType == "video/mp4" {
-		if fsFile, err := fastStartMP4(tmpFile); err != nil {
+		if fsFile, newSize, newSHA, replaced, err := maybeFastStartMP4(tmpFile, sizeBytes); err != nil {
 			log.Printf("mp4 faststart failed, using original file: %v", err)
-		} else if fsFile != tmpFile {
+		} else if replaced {
 			defer os.Remove(fsFile.Name())
 			defer fsFile.Close()
-			if st, statErr := fsFile.Stat(); statErr == nil && st.Size() > 0 {
-				sizeBytes = st.Size()
-			}
 			tmpFile = fsFile
+			sizeBytes = newSize
+			shaHex = newSHA
 		}
 	}
 
@@ -527,8 +525,12 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 	ext := extByMIME(mimeType)
 	publicURL := fmt.Sprintf("/media/%s%s", assetID, ext)
 
+	// Set assetID on chunks and persist asset + chunks atomically
+	for i := range chunks {
+		chunks[i].AssetID = assetID
+	}
 	sha := shaHex
-	asset, err := s.repo.Create(ctx, CreateAssetInput{
+	asset, err := s.repo.CreateAssetWithChunks(ctx, CreateAssetInput{
 		ID:                   assetID,
 		Provider:             p.Name(),
 		ProviderFileID:       "",
@@ -540,17 +542,9 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 		Project:              strings.TrimSpace(req.Project),
 		Usage:                req.Usage,
 		IsChunked:            true,
-	})
+	}, chunks)
 	if err != nil {
-		return Asset{}, fmt.Errorf("save media metadata failed: %w", err)
-	}
-
-	// Set assetID on chunks before saving
-	for i := range chunks {
-		chunks[i].AssetID = assetID
-	}
-	if err := s.repo.SaveChunks(ctx, assetID, chunks); err != nil {
-		return Asset{}, fmt.Errorf("save chunks failed: %w", err)
+		return Asset{}, fmt.Errorf("save media metadata and chunks failed: %w", err)
 	}
 
 	return asset, nil
@@ -835,14 +829,13 @@ func (s *Service) Delete(ctx context.Context, id string, overrideProvider provid
 				}
 			}
 		}
-		if err := s.repo.DeleteChunks(ctx, id); err != nil {
-			return Asset{}, fmt.Errorf("delete chunk records: %w", err)
-		}
-	} else {
-		if !skipPhysicalDelete {
-			if err := p.Delete(ctx, asset.ProviderFileID, asset.ProviderBucketOrChat); err != nil {
-				return Asset{}, fmt.Errorf("delete from provider %q failed: %w", p.Name(), err)
-			}
+		s.invalidateAssetCache(id)
+		return s.repo.DeleteAssetWithChunks(ctx, id)
+	}
+
+	if !skipPhysicalDelete {
+		if err := p.Delete(ctx, asset.ProviderFileID, asset.ProviderBucketOrChat); err != nil {
+			return Asset{}, fmt.Errorf("delete from provider %q failed: %w", p.Name(), err)
 		}
 	}
 
@@ -897,7 +890,22 @@ func (s *Service) TryDedupBySHA256(ctx context.Context, shaHex, project, usage s
 	assetID := newUUID()
 	ext := extByMIME(existingAsset.MIMEType)
 	publicURL := fmt.Sprintf("/media/%s%s", assetID, ext)
-	asset, err := s.repo.Create(ctx, CreateAssetInput{
+	var newChunks []Chunk
+	if existingAsset.IsChunked {
+		chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
+		if err != nil {
+			return Asset{}, false, fmt.Errorf("duplicate asset get chunks failed: %w", err)
+		}
+		newChunks = make([]Chunk, len(chunks))
+		for i, c := range chunks {
+			newChunks[i] = Chunk{
+				AssetID:     assetID,
+				ChunkIndex:  c.ChunkIndex,
+				ChunkFileID: c.ChunkFileID,
+			}
+		}
+	}
+	asset, err := s.repo.CreateAssetWithChunks(ctx, CreateAssetInput{
 		ID:                   assetID,
 		Provider:             existingAsset.Provider,
 		ProviderFileID:       existingAsset.ProviderFileID,
@@ -909,26 +917,9 @@ func (s *Service) TryDedupBySHA256(ctx context.Context, shaHex, project, usage s
 		Project:              project,
 		Usage:                usage,
 		IsChunked:            existingAsset.IsChunked,
-	})
+	}, newChunks)
 	if err != nil {
 		return Asset{}, false, fmt.Errorf("duplicate asset metadata creation failed: %w", err)
-	}
-	if existingAsset.IsChunked {
-		chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
-		if err != nil {
-			return Asset{}, false, fmt.Errorf("duplicate asset get chunks failed: %w", err)
-		}
-		newChunks := make([]Chunk, len(chunks))
-		for i, c := range chunks {
-			newChunks[i] = Chunk{
-				AssetID:     assetID,
-				ChunkIndex:  c.ChunkIndex,
-				ChunkFileID: c.ChunkFileID,
-			}
-		}
-		if err := s.repo.SaveChunks(ctx, assetID, newChunks); err != nil {
-			return Asset{}, false, fmt.Errorf("duplicate asset save chunks failed: %w", err)
-		}
 	}
 	return asset, true, nil
 }
@@ -989,17 +980,22 @@ func (s *Service) InitChunkedUpload(ctx context.Context, in InitUploadInput) (In
 	}
 
 	uploadID := newUUID()
+	expectedSHA := strings.ToLower(strings.TrimSpace(in.SHA256))
+	if len(expectedSHA) != 64 {
+		expectedSHA = ""
+	}
 	sess := &uploadSession{
-		id:           uploadID,
-		project:      project,
-		usage:        usage,
-		fileName:     fileName,
-		declaredMIME: in.DeclaredMIMEType,
-		sizeBytes:    in.SizeBytes,
-		totalChunks:  totalChunks,
-		tmpFile:      tmpFile,
-		received:     make(map[int]bool, totalChunks),
-		createdAt:    time.Now(),
+		id:             uploadID,
+		project:        project,
+		usage:          usage,
+		fileName:       fileName,
+		declaredMIME:   in.DeclaredMIMEType,
+		expectedSHA256: expectedSHA,
+		sizeBytes:      in.SizeBytes,
+		totalChunks:    totalChunks,
+		tmpFile:        tmpFile,
+		received:       make(map[int]bool, totalChunks),
+		createdAt:      time.Now(),
 	}
 
 	s.sessionsMu.Lock()
@@ -1028,21 +1024,31 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 	}
 
 	startOffset := int64(chunkIndex) * chunkSize
-	expectedMax := chunkSize
-	if startOffset+expectedMax > sess.sizeBytes {
-		expectedMax = sess.sizeBytes - startOffset
+	expectedSize := chunkSize
+	if startOffset+expectedSize > sess.sizeBytes {
+		expectedSize = sess.sizeBytes - startOffset
 	}
+
+	// Stage incoming chunk into an isolated temp file so failed/short/concurrent writes never corrupt committed data.
+	chunkTmp, err := os.CreateTemp("", "media-chunk-*")
+	if err != nil {
+		return 0, 0, fmt.Errorf("create chunk temp file: %w", err)
+	}
+	defer func() {
+		_ = chunkTmp.Close()
+		_ = os.Remove(chunkTmp.Name())
+	}()
 
 	buf := make([]byte, 256*1024)
 	var written int64
 	var sniffHead []byte
-	var singleHasher = sha256.New()
+	singleHasher := sha256.New()
 	isSingleChunk := sess.totalChunks == 1 && chunkIndex == 0
 
 	for {
 		n, readErr := src.Read(buf)
 		if n > 0 {
-			if written+int64(n) > expectedMax {
+			if written+int64(n) > expectedSize {
 				return 0, 0, ErrFileTooLarge
 			}
 			if chunkIndex == 0 && len(sniffHead) < 512 {
@@ -1055,8 +1061,8 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 			if isSingleChunk {
 				_, _ = singleHasher.Write(buf[:n])
 			}
-			if _, wErr := sess.tmpFile.WriteAt(buf[:n], startOffset+written); wErr != nil {
-				return 0, 0, fmt.Errorf("write chunk at offset: %w", wErr)
+			if _, wErr := chunkTmp.Write(buf[:n]); wErr != nil {
+				return 0, 0, fmt.Errorf("write staged chunk: %w", wErr)
 			}
 			written += int64(n)
 		}
@@ -1068,7 +1074,40 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 		}
 	}
 
+	if written != expectedSize {
+		return 0, 0, fmt.Errorf("incomplete chunk %d: got %d bytes, expected %d bytes", chunkIndex, written, expectedSize)
+	}
+
+	if _, err := chunkTmp.Seek(0, io.SeekStart); err != nil {
+		return 0, 0, fmt.Errorf("rewind staged chunk: %w", err)
+	}
+
 	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.completing || sess.tmpFile == nil {
+		return 0, 0, fmt.Errorf("upload session %s is already completing or closed", uploadID)
+	}
+
+	var offset int64
+	for {
+		n, readErr := chunkTmp.Read(buf)
+		if n > 0 {
+			if _, wErr := sess.tmpFile.WriteAt(buf[:n], startOffset+offset); wErr != nil {
+				return 0, 0, fmt.Errorf("commit chunk at offset: %w", wErr)
+			}
+			offset += int64(n)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return 0, 0, fmt.Errorf("read staged chunk: %w", readErr)
+		}
+	}
+	if offset != expectedSize {
+		return 0, 0, fmt.Errorf("commit chunk %d short write: %d/%d", chunkIndex, offset, expectedSize)
+	}
+
 	if chunkIndex == 0 && len(sniffHead) > 0 {
 		sess.sniff = sniffHead
 	}
@@ -1076,38 +1115,60 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 		sess.singleChunkSHA = hex.EncodeToString(singleHasher.Sum(nil))
 	}
 	sess.received[chunkIndex] = true
-	receivedCount := len(sess.received)
-	totalChunks := sess.totalChunks
-	sess.mu.Unlock()
-
-	return receivedCount, totalChunks, nil
+	return len(sess.received), sess.totalChunks, nil
 }
 
 func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, overrideProvider provider.StorageProvider) (Asset, error) {
 	s.sessionsMu.Lock()
 	sess, ok := s.uploadSessions[uploadID]
-	if ok {
-		delete(s.uploadSessions, uploadID)
-	}
 	s.sessionsMu.Unlock()
 	if !ok {
 		return Asset{}, ErrNotFound
 	}
 
+	sess.mu.Lock()
+	if sess.completing {
+		sess.mu.Unlock()
+		return Asset{}, fmt.Errorf("upload session %s is already completing", uploadID)
+	}
+	if len(sess.received) < sess.totalChunks {
+		received := len(sess.received)
+		total := sess.totalChunks
+		sess.mu.Unlock()
+		return Asset{}, fmt.Errorf("upload incomplete: received %d/%d chunks", received, total)
+	}
+	for i := 0; i < sess.totalChunks; i++ {
+		if !sess.received[i] {
+			received := len(sess.received)
+			total := sess.totalChunks
+			sess.mu.Unlock()
+			return Asset{}, fmt.Errorf("upload incomplete: missing chunk %d (%d/%d received)", i, received, total)
+		}
+	}
+	sess.completing = true
 	tmpFile := sess.tmpFile
+	sniff := sess.sniff
+	precomputedSHA := sess.singleChunkSHA
+	expectedSHA := sess.expectedSHA256
+	sess.mu.Unlock()
+
+	keepSession := true
 	defer func() {
+		if keepSession {
+			sess.mu.Lock()
+			sess.completing = false
+			sess.mu.Unlock()
+			return
+		}
+		s.sessionsMu.Lock()
+		delete(s.uploadSessions, uploadID)
+		s.sessionsMu.Unlock()
+		sess.mu.Lock()
+		sess.tmpFile = nil
+		sess.mu.Unlock()
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpFile.Name())
 	}()
-
-	sess.mu.Lock()
-	if len(sess.received) < sess.totalChunks {
-		sess.mu.Unlock()
-		return Asset{}, fmt.Errorf("upload incomplete: received %d/%d chunks", len(sess.received), sess.totalChunks)
-	}
-	sniff := sess.sniff
-	precomputedSHA := sess.singleChunkSHA
-	sess.mu.Unlock()
 
 	p := overrideProvider
 	if p == nil {
@@ -1118,12 +1179,20 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		}
 	}
 
+	st, err := tmpFile.Stat()
+	if err != nil {
+		return Asset{}, fmt.Errorf("stat session file: %w", err)
+	}
+	sizeBytes := sess.sizeBytes
+	if st.Size() != sizeBytes {
+		return Asset{}, fmt.Errorf("upload size mismatch: got %d bytes, expected %d bytes", st.Size(), sizeBytes)
+	}
+
 	mimeType, mediaKind, err := normalizeAndValidateMIME(sess.fileName, sess.declaredMIME, sniff)
 	if err != nil {
 		return Asset{}, err
 	}
 
-	sizeBytes := sess.sizeBytes
 	if mediaKind == "image" {
 		if mimeType != "image/svg+xml" && sizeBytes < minImageSizeBytes {
 			return Asset{}, fmt.Errorf("image file too small (%d bytes, min %d bytes required), empty or 1x1 dummy placeholders are rejected: %w", sizeBytes, minImageSizeBytes, ErrInvalidFileType)
@@ -1165,6 +1234,12 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 			return Asset{}, fmt.Errorf("rewind session file: %w", err)
 		}
 	}
+	if expectedSHA != "" && !strings.EqualFold(shaHex, expectedSHA) {
+		return Asset{}, fmt.Errorf("sha256 mismatch: computed %s, expected %s", shaHex, expectedSHA)
+	}
+
+	// Session integrity checks passed; finalize and clean up session when this call exits.
+	keepSession = false
 
 	usage := sess.usage
 	if usage == "" {
@@ -1175,7 +1250,22 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		assetID := newUUID()
 		ext := extByMIME(mimeType)
 		publicURL := fmt.Sprintf("/media/%s%s", assetID, ext)
-		asset, err := s.repo.Create(ctx, CreateAssetInput{
+		var newChunks []Chunk
+		if existingAsset.IsChunked {
+			chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
+			if err != nil {
+				return Asset{}, fmt.Errorf("duplicate asset get chunks failed: %w", err)
+			}
+			newChunks = make([]Chunk, len(chunks))
+			for i, c := range chunks {
+				newChunks[i] = Chunk{
+					AssetID:     assetID,
+					ChunkIndex:  c.ChunkIndex,
+					ChunkFileID: c.ChunkFileID,
+				}
+			}
+		}
+		asset, err := s.repo.CreateAssetWithChunks(ctx, CreateAssetInput{
 			ID:                   assetID,
 			Provider:             existingAsset.Provider,
 			ProviderFileID:       existingAsset.ProviderFileID,
@@ -1187,40 +1277,22 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 			Project:              sess.project,
 			Usage:                usage,
 			IsChunked:            existingAsset.IsChunked,
-		})
+		}, newChunks)
 		if err != nil {
 			return Asset{}, fmt.Errorf("duplicate asset metadata creation failed: %w", err)
-		}
-		if existingAsset.IsChunked {
-			chunks, err := s.repo.GetChunks(ctx, existingAsset.ID)
-			if err != nil {
-				return Asset{}, fmt.Errorf("duplicate asset get chunks failed: %w", err)
-			}
-			newChunks := make([]Chunk, len(chunks))
-			for i, c := range chunks {
-				newChunks[i] = Chunk{
-					AssetID:     assetID,
-					ChunkIndex:  c.ChunkIndex,
-					ChunkFileID: c.ChunkFileID,
-				}
-			}
-			if err := s.repo.SaveChunks(ctx, assetID, newChunks); err != nil {
-				return Asset{}, fmt.Errorf("duplicate asset save chunks failed: %w", err)
-			}
 		}
 		return asset, nil
 	}
 
 	if mediaKind == "video" && mimeType == "video/mp4" {
-		if fsFile, err := fastStartMP4(tmpFile); err != nil {
+		if fsFile, newSize, newSHA, replaced, err := maybeFastStartMP4(tmpFile, sizeBytes); err != nil {
 			log.Printf("mp4 faststart failed, using original file: %v", err)
-		} else if fsFile != tmpFile {
+		} else if replaced {
 			defer os.Remove(fsFile.Name())
 			defer fsFile.Close()
-			if st, statErr := fsFile.Stat(); statErr == nil && st.Size() > 0 {
-				sizeBytes = st.Size()
-			}
 			tmpFile = fsFile
+			sizeBytes = newSize
+			shaHex = newSHA
 		}
 	}
 
@@ -1489,6 +1561,40 @@ func extByMIME(mimeType string) string {
 	}
 }
 
+// maybeFastStartMP4 runs fastStartMP4 only when the file is within maxFastStartMP4SizeBytes
+// (because qtfaststart buffers the full file in memory), recomputing size and SHA-256 when replaced.
+func maybeFastStartMP4(tmpFile *os.File, sizeBytes int64) (*os.File, int64, string, bool, error) {
+	if sizeBytes > maxFastStartMP4SizeBytes {
+		log.Printf("mp4 faststart skipped: file size %d bytes exceeds safe in-memory limit %d bytes", sizeBytes, maxFastStartMP4SizeBytes)
+		return tmpFile, sizeBytes, "", false, nil
+	}
+	fsFile, err := fastStartMP4(tmpFile)
+	if err != nil {
+		return tmpFile, sizeBytes, "", false, err
+	}
+	if fsFile == tmpFile {
+		return tmpFile, sizeBytes, "", false, nil
+	}
+	if _, err := fsFile.Seek(0, io.SeekStart); err != nil {
+		_ = fsFile.Close()
+		_ = os.Remove(fsFile.Name())
+		return tmpFile, sizeBytes, "", false, fmt.Errorf("seek faststart output: %w", err)
+	}
+	h := sha256.New()
+	newSize, err := io.CopyBuffer(h, fsFile, make([]byte, 256*1024))
+	if err != nil {
+		_ = fsFile.Close()
+		_ = os.Remove(fsFile.Name())
+		return tmpFile, sizeBytes, "", false, fmt.Errorf("hash faststart output: %w", err)
+	}
+	if _, err := fsFile.Seek(0, io.SeekStart); err != nil {
+		_ = fsFile.Close()
+		_ = os.Remove(fsFile.Name())
+		return tmpFile, sizeBytes, "", false, fmt.Errorf("rewind faststart output: %w", err)
+	}
+	return fsFile, newSize, hex.EncodeToString(h.Sum(nil)), true, nil
+}
+
 // fastStartMP4 moves the moov atom to the beginning of an MP4 file for streaming.
 // Returns a new temp file with the faststarted data, or the original file if already faststart.
 // Caller is responsible for cleaning up both the original and returned temp files.
@@ -1633,7 +1739,7 @@ func maybeResizeCover(tmpFile *os.File, mimeType string, origSize int64) (outFil
 	encodedMIME := mimeType
 
 	switch strings.ToLower(mimeType) {
-	case "image/png":
+	case "image/png", "image/webp":
 		if isImageOpaque(targetImg) {
 			encodedMIME = "image/jpeg"
 			if err := jpeg.Encode(&buf, targetImg, &jpeg.Options{Quality: coverJPEGQuality}); err != nil {
@@ -1647,7 +1753,7 @@ func maybeResizeCover(tmpFile *os.File, mimeType string, origSize int64) (outFil
 			}
 		}
 	default:
-		// JPEG and static WebP: encode to compact JPEG (30-60KB at <=720px);
+		// Opaque JPEG: encode to compact JPEG (30-60KB at <=720px);
 		// downstream browsers requesting WebP still get automatic WebP delivery via DiskCache.
 		encodedMIME = "image/jpeg"
 		if err := jpeg.Encode(&buf, targetImg, &jpeg.Options{Quality: coverJPEGQuality}); err != nil {
@@ -1730,10 +1836,12 @@ func resizeImageBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
 			r01, g01, b01, a01 := src.At(sb.Min.X+x0, sb.Min.Y+y1).RGBA()
 			r11, g11, b11, a11 := src.At(sb.Min.X+x1, sb.Min.Y+y1).RGBA()
 
-			blend := func(c00, c10, c01, c11 uint32) uint8 {
+			blendFloat := func(c00, c10, c01, c11 uint32) float64 {
 				top := float64(c00)*(1-wx) + float64(c10)*wx
 				bot := float64(c01)*(1-wx) + float64(c11)*wx
-				v := (top*(1-wy) + bot*wy) / 257.0
+				return top*(1-wy) + bot*wy
+			}
+			clampByte := func(v float64) uint8 {
 				if v < 0 {
 					return 0
 				}
@@ -1743,11 +1851,20 @@ func resizeImageBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
 				return uint8(math.Round(v))
 			}
 
+			// color.RGBA() returns alpha-premultiplied values; convert back to straight NRGBA to avoid dark fringes.
+			aPremul := blendFloat(a00, a10, a01, a11)
+			var rVal, gVal, bVal float64
+			if aPremul > 0 {
+				rVal = blendFloat(r00, r10, r01, r11) * 255.0 / aPremul
+				gVal = blendFloat(g00, g10, g01, g11) * 255.0 / aPremul
+				bVal = blendFloat(b00, b10, b01, b11) * 255.0 / aPremul
+			}
+
 			idx := dst.PixOffset(x, y)
-			dst.Pix[idx] = blend(r00, r10, r01, r11)
-			dst.Pix[idx+1] = blend(g00, g10, g01, g11)
-			dst.Pix[idx+2] = blend(b00, b10, b01, b11)
-			dst.Pix[idx+3] = blend(a00, a10, a01, a11)
+			dst.Pix[idx] = clampByte(rVal)
+			dst.Pix[idx+1] = clampByte(gVal)
+			dst.Pix[idx+2] = clampByte(bVal)
+			dst.Pix[idx+3] = clampByte(aPremul / 257.0)
 		}
 	}
 	return dst

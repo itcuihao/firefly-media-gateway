@@ -187,25 +187,12 @@ WHERE 1=1
 	}
 
 	if filter.OnlyPublic && len(filter.PrivateRules) > 0 {
-		hasAll := false
-		var specificRules []string
-		for _, rule := range filter.PrivateRules {
-			if rule == "*" || rule == "all" {
-				hasAll = true
-				break
-			}
-			specificRules = append(specificRules, rule)
-		}
-		if hasAll {
+		clause, extraArgs, denyAll := sqlitePrivateRuleClause(filter.PrivateRules)
+		if denyAll {
 			sb.WriteString(" AND 1=0") // No public access allowed
-		} else if len(specificRules) > 0 {
-			var placeholders []string
-			for _, rule := range specificRules {
-				placeholders = append(placeholders, "?")
-				args = append(args, rule)
-			}
-			inList := strings.Join(placeholders, ", ")
-			sb.WriteString(fmt.Sprintf(" AND project NOT IN (%s) AND usage NOT IN (%s)", inList, inList))
+		} else if clause != "" {
+			sb.WriteString(clause)
+			args = append(args, extraArgs...)
 		}
 	}
 
@@ -284,25 +271,12 @@ func (r *SQLiteRepository) Count(ctx context.Context, filter media.ListFilter) (
 	}
 
 	if filter.OnlyPublic && len(filter.PrivateRules) > 0 {
-		hasAll := false
-		var specificRules []string
-		for _, rule := range filter.PrivateRules {
-			if rule == "*" || rule == "all" {
-				hasAll = true
-				break
-			}
-			specificRules = append(specificRules, rule)
-		}
-		if hasAll {
+		clause, extraArgs, denyAll := sqlitePrivateRuleClause(filter.PrivateRules)
+		if denyAll {
 			return 0, nil
-		} else if len(specificRules) > 0 {
-			var placeholders []string
-			for _, rule := range specificRules {
-				placeholders = append(placeholders, "?")
-				args = append(args, rule)
-			}
-			inList := strings.Join(placeholders, ", ")
-			sb.WriteString(fmt.Sprintf(" AND project NOT IN (%s) AND usage NOT IN (%s)", inList, inList))
+		} else if clause != "" {
+			sb.WriteString(clause)
+			args = append(args, extraArgs...)
 		}
 	}
 
@@ -355,25 +329,12 @@ FROM media_assets WHERE 1=1`)
 		sb.WriteString(fmt.Sprintf(" AND project IN (%s)", strings.Join(placeholders, ", ")))
 	}
 	if filter.OnlyPublic && len(filter.PrivateRules) > 0 {
-		hasAll := false
-		var specificRules []string
-		for _, rule := range filter.PrivateRules {
-			if rule == "*" || rule == "all" {
-				hasAll = true
-				break
-			}
-			specificRules = append(specificRules, rule)
-		}
-		if hasAll {
+		clause, extraArgs, denyAll := sqlitePrivateRuleClause(filter.PrivateRules)
+		if denyAll {
 			return media.MediaStats{}, nil
-		} else if len(specificRules) > 0 {
-			var placeholders []string
-			for _, rule := range specificRules {
-				placeholders = append(placeholders, "?")
-				args = append(args, rule)
-			}
-			inList := strings.Join(placeholders, ", ")
-			sb.WriteString(fmt.Sprintf(" AND project NOT IN (%s) AND usage NOT IN (%s)", inList, inList))
+		} else if clause != "" {
+			sb.WriteString(clause)
+			args = append(args, extraArgs...)
 		}
 	}
 
@@ -557,6 +518,124 @@ func (r *SQLiteRepository) DeleteChunks(ctx context.Context, assetID string) err
 	const q = `DELETE FROM media_chunks WHERE asset_id = ?`
 	_, err := r.db.ExecContext(ctx, q, assetID)
 	return err
+}
+
+func sqlitePrivateRuleClause(privateRules []string) (string, []any, bool) {
+	var specificRules []string
+	for _, rule := range privateRules {
+		if rule == "*" || rule == "all" {
+			return "", nil, true
+		}
+		if rule != "" {
+			specificRules = append(specificRules, rule)
+		}
+	}
+	if len(specificRules) == 0 {
+		return "", nil, false
+	}
+	placeholders := make([]string, len(specificRules))
+	args := make([]any, 0, len(specificRules)*2)
+	for i, rule := range specificRules {
+		placeholders[i] = "?"
+		args = append(args, rule)
+	}
+	for _, rule := range specificRules {
+		args = append(args, rule)
+	}
+	inList := strings.Join(placeholders, ", ")
+	return fmt.Sprintf(" AND project NOT IN (%s) AND usage NOT IN (%s)", inList, inList), args, false
+}
+
+func (r *SQLiteRepository) CreateAssetWithChunks(ctx context.Context, input media.CreateAssetInput, chunks []media.Chunk) (media.Asset, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return media.Asset{}, fmt.Errorf("begin create asset with chunks tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const q = `
+INSERT INTO media_assets (
+	id, provider, provider_file_id, provider_bucket_or_chat,
+	public_url, mime_type, size_bytes, sha256,
+	project, usage, status, is_chunked
+)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+RETURNING
+	id, provider, provider_file_id, provider_bucket_or_chat,
+	public_url, mime_type, size_bytes, sha256,
+	project, usage, status, created_at, updated_at, deleted_at, is_chunked
+`
+	row := tx.QueryRowContext(ctx, q,
+		input.ID,
+		input.Provider,
+		input.ProviderFileID,
+		nullableString(input.ProviderBucketOrChat),
+		input.PublicURL,
+		input.MIMEType,
+		input.SizeBytes,
+		nullableString(input.SHA256),
+		input.Project,
+		input.Usage,
+		media.StatusActive,
+		input.IsChunked,
+	)
+	asset, err := scanSQLiteAsset(row)
+	if err != nil {
+		return media.Asset{}, fmt.Errorf("insert media asset: %w", err)
+	}
+
+	if len(chunks) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO media_chunks (asset_id, chunk_index, chunk_file_id) VALUES (?, ?, ?)`)
+		if err != nil {
+			return media.Asset{}, fmt.Errorf("prepare save chunks stmt: %w", err)
+		}
+		defer stmt.Close()
+		for _, c := range chunks {
+			if _, err := stmt.ExecContext(ctx, asset.ID, c.ChunkIndex, c.ChunkFileID); err != nil {
+				return media.Asset{}, fmt.Errorf("save chunk %d: %w", c.ChunkIndex, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return media.Asset{}, fmt.Errorf("commit create asset with chunks tx: %w", err)
+	}
+	return asset, nil
+}
+
+func (r *SQLiteRepository) DeleteAssetWithChunks(ctx context.Context, id string) (media.Asset, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return media.Asset{}, fmt.Errorf("begin delete asset with chunks tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_chunks WHERE asset_id = ?`, id); err != nil {
+		return media.Asset{}, fmt.Errorf("delete chunk records: %w", err)
+	}
+
+	const q = `
+UPDATE media_assets
+SET status = ?, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+WHERE id = ?
+RETURNING
+	id, provider, provider_file_id, provider_bucket_or_chat,
+	public_url, mime_type, size_bytes, sha256,
+	project, usage, status, created_at, updated_at, deleted_at, is_chunked
+`
+	row := tx.QueryRowContext(ctx, q, media.StatusDeleted, id)
+	asset, err := scanSQLiteAsset(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return media.Asset{}, media.ErrNotFound
+		}
+		return media.Asset{}, fmt.Errorf("mark media deleted: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return media.Asset{}, fmt.Errorf("commit delete asset with chunks tx: %w", err)
+	}
+	return asset, nil
 }
 
 func (r *SQLiteRepository) GetActiveBySHA256(ctx context.Context, sha256 string) (media.Asset, error) {

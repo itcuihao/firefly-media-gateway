@@ -45,4 +45,7 @@ type Repository interface {
 	SaveChunks(ctx context.Context, assetID string, chunks []Chunk) error
 	GetChunks(ctx context.Context, assetID string) ([]Chunk, error)
 	DeleteChunks(ctx context.Context, assetID string) error
+
+	CreateAssetWithChunks(ctx context.Context, input CreateAssetInput, chunks []Chunk) (Asset, error)
+	DeleteAssetWithChunks(ctx context.Context, id string) (Asset, error)
 }

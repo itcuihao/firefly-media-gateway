@@ -3,10 +3,14 @@ package s3
 import (
 	"context"
 	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"firefly-media-gateway/internal/media"
@@ -17,6 +21,10 @@ type Gateway struct {
 	mediaService  *media.Service
 	publicBaseURL string
 	authToken     string
+	privateRules  []string
+
+	keyMu    sync.RWMutex
+	keyIndex map[string]string // exact "{bucket}/{key}" -> active asset ID
 }
 
 // NewGateway 创建 S3 网关，支持可选的 authToken
@@ -29,7 +37,43 @@ func NewGateway(svc *media.Service, publicBaseURL string, authToken ...string) *
 		mediaService:  svc,
 		publicBaseURL: strings.TrimRight(publicBaseURL, "/"),
 		authToken:     token,
+		keyIndex:      make(map[string]string),
 	}
+}
+
+// SetPrivateRules configures private access rules aligned with the REST API.
+func (g *Gateway) SetPrivateRules(rules []string) {
+	cleaned := make([]string, 0, len(rules))
+	for _, r := range rules {
+		if r = strings.TrimSpace(r); r != "" {
+			cleaned = append(cleaned, r)
+		}
+	}
+	g.privateRules = cleaned
+}
+
+func (g *Gateway) isAssetPublic(asset media.Asset) bool {
+	if len(g.privateRules) == 0 {
+		return true
+	}
+	for _, rule := range g.privateRules {
+		if rule == "*" || rule == "all" {
+			return false
+		}
+		if rule == asset.Project || rule == asset.Usage {
+			return false
+		}
+	}
+	return true
+}
+
+func newRandomAssetID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		h := md5.Sum([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+		return fmt.Sprintf("%x", h)
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // Handler 返回 HTTP 处理器
@@ -81,6 +125,10 @@ func (g *Gateway) handleS3Request(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		if r.URL.Query().Has("uploadId") || r.URL.Query().Has("partNumber") {
+			g.writeError(w, "NotImplemented", "S3 multipart upload is not implemented", http.StatusNotImplemented)
+			return
+		}
 		g.handlePutObject(w, r, bucket, key)
 	case http.MethodPost:
 		if !g.isAuthorized(r) {
@@ -89,6 +137,10 @@ func (g *Gateway) handleS3Request(w http.ResponseWriter, r *http.Request) {
 		}
 		g.handlePostObject(w, r, bucket, key)
 	case http.MethodGet:
+		if r.URL.Query().Has("uploadId") || r.URL.Query().Has("uploads") {
+			g.writeError(w, "NotImplemented", "S3 multipart upload is not implemented", http.StatusNotImplemented)
+			return
+		}
 		if key == "" {
 			g.handleListObjects(w, r, bucket)
 		} else {
@@ -97,6 +149,10 @@ func (g *Gateway) handleS3Request(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		if !g.isAuthorized(r) {
 			g.writeError(w, "AccessDenied", "Access Denied (authentication required)", http.StatusForbidden)
+			return
+		}
+		if r.URL.Query().Has("uploadId") {
+			g.writeError(w, "NotImplemented", "S3 multipart upload is not implemented", http.StatusNotImplemented)
 			return
 		}
 		if key == "" {
@@ -242,11 +298,15 @@ func keyToAssetID(key string) string {
 	return fmt.Sprintf("%x", h)
 }
 
-// resolveAssetID 解析指定 key 对应的资产 ID
+// resolveAssetID 精确解析指定 (bucket, key) 对应的活跃资产 ID（禁止模糊匹配误删）
 func (g *Gateway) resolveAssetID(ctx context.Context, r *http.Request, bucket, key string) (string, error) {
 	// 1. 优先使用 URL 查询参数 ?asset_id=...
-	if id := r.URL.Query().Get("asset_id"); id != "" {
-		return id, nil
+	if id := strings.TrimSpace(r.URL.Query().Get("asset_id")); id != "" {
+		asset, err := g.mediaService.GetMeta(ctx, id)
+		if err == nil && asset.ID != "" && asset.Status == media.StatusActive {
+			return asset.ID, nil
+		}
+		return "", fmt.Errorf("asset not found for asset_id: %s", id)
 	}
 
 	cleanKey := strings.Trim(key, "/")
@@ -254,68 +314,35 @@ func (g *Gateway) resolveAssetID(ctx context.Context, r *http.Request, bucket, k
 		return "", fmt.Errorf("empty key")
 	}
 
-	// 2. 检查由 key 直接派生的 ID (支持原生 32 位 UUID 或 key 映射的确定性 ID)
-	candidateID := keyToAssetID(cleanKey)
-	if asset, err := g.mediaService.GetMeta(ctx, candidateID); err == nil && asset.ID != "" {
-		return asset.ID, nil
-	}
-
-	// 3. 检查带 bucket 路径派生的 ID
-	if bucket != "" {
-		bucketCandidateID := keyToAssetID(bucket + "/" + cleanKey)
-		if asset, err := g.mediaService.GetMeta(ctx, bucketCandidateID); err == nil && asset.ID != "" {
+	// 2. 精确查找内存索引中的 (bucket, key) -> latest asset ID
+	fullKey := bucket + "/" + cleanKey
+	g.keyMu.RLock()
+	indexedID := g.keyIndex[fullKey]
+	g.keyMu.RUnlock()
+	if indexedID != "" {
+		if asset, err := g.mediaService.GetMeta(ctx, indexedID); err == nil && asset.ID != "" && asset.Status == media.StatusActive {
 			return asset.ID, nil
 		}
 	}
 
-	// 4. 按 project, usage, filename 模糊匹配已存在的活跃文件
-	var parts []string
-	for _, p := range strings.Split(cleanKey, "/") {
-		if p != "" {
-			parts = append(parts, p)
+	// 3. 检查带 bucket 路径派生的确定性 ID（多 bucket 隔离）
+	if bucket != "" {
+		bucketCandidateID := keyToAssetID(fullKey)
+		if asset, err := g.mediaService.GetMeta(ctx, bucketCandidateID); err == nil && asset.ID != "" && asset.Status == media.StatusActive {
+			return asset.ID, nil
 		}
 	}
-	if len(parts) == 0 {
-		return "", fmt.Errorf("empty key")
-	}
-	var project, usage, search string
-	if len(parts) >= 3 {
-		project = parts[0]
-		usage = parts[1]
-		search = strings.Join(parts[2:], "/")
-	} else if len(parts) == 2 {
-		project = parts[0]
-		search = parts[1]
-	} else {
-		search = parts[0]
-	}
 
-	filter := media.ListFilter{
-		Limit:   5,
-		Project: project,
-		Usage:   usage,
-		Search:  search,
-		Status:  media.StatusActive,
-	}
-	assets, _, err := g.mediaService.List(ctx, filter)
-	if err == nil && len(assets) > 0 {
-		return assets[0].ID, nil
-	}
-
-	// 尝试去掉后缀名再匹配
-	ext := path.Ext(search)
-	if ext != "" {
-		baseSearch := strings.TrimSuffix(search, ext)
-		filter.Search = baseSearch
-		if assets, _, err := g.mediaService.List(ctx, filter); err == nil && len(assets) > 0 {
-			return assets[0].ID, nil
-		}
+	// 4. 兼容旧版未带 bucket 前缀的确定性 ID
+	candidateID := keyToAssetID(cleanKey)
+	if asset, err := g.mediaService.GetMeta(ctx, candidateID); err == nil && asset.ID != "" && asset.Status == media.StatusActive {
+		return asset.ID, nil
 	}
 
 	return "", fmt.Errorf("asset not found for key: %s", key)
 }
 
-// handlePutObject 上传对象
+// handlePutObject 上传对象（先上传新版本，成功后原子切换索引并软删除旧版本，避免覆盖失败破坏原资源）
 func (g *Gateway) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	ctx := r.Context()
 
@@ -327,15 +354,19 @@ func (g *Gateway) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		contentType = "application/octet-stream"
 	}
 
-	// 计算对象对应的确定性或显式 AssetID
-	assetID := keyToAssetID(key)
+	cleanKey := strings.Trim(key, "/")
+	fullKey := bucket + "/" + cleanKey
+	existingID, _ := g.resolveAssetID(ctx, r, bucket, key)
 
-	// S3 协议规范覆盖语义：如果已存在同名对象，先标记删除再覆盖
-	if existingID, err := g.resolveAssetID(ctx, r, bucket, key); err == nil && existingID != "" {
-		_, _ = g.mediaService.Delete(ctx, existingID, nil)
+	// 新版本始终使用独立资产 ID，避免软删除后的主键冲突
+	assetID := keyToAssetID(fullKey)
+	if existingID != "" && existingID == assetID {
+		assetID = newRandomAssetID()
+	} else if existingAsset, err := g.mediaService.GetMeta(ctx, assetID); err == nil && existingAsset.ID != "" {
+		assetID = newRandomAssetID()
 	}
 
-	// 调用上传服务
+	// 调用上传服务（先写入新资产）
 	req := media.UploadRequest{
 		ID:                  assetID,
 		Project:             project,
@@ -351,6 +382,14 @@ func (g *Gateway) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
+	// 新版本上传成功后更新映射并软删除旧版本
+	g.keyMu.Lock()
+	g.keyIndex[fullKey] = asset.ID
+	g.keyMu.Unlock()
+	if existingID != "" && existingID != asset.ID {
+		_, _ = g.mediaService.Delete(ctx, existingID, nil)
+	}
+
 	// 返回 S3 风格响应
 	etag := ""
 	if asset.SHA256 != nil {
@@ -361,40 +400,17 @@ func (g *Gateway) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 	w.WriteHeader(http.StatusOK)
 }
 
-// handlePostObject 支持 S3 分段上传 (Multipart Upload) 的初始化与完成请求
+// handlePostObject 对尚未完整实现的 S3 Multipart Upload 明确返回 501 NotImplemented
 func (g *Gateway) handlePostObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	// S3 InitiateMultipartUpload: POST /s3/{bucket}/{key}?uploads
-	if r.URL.Query().Has("uploads") {
-		uploadID := fmt.Sprintf("mpu-%s-%d", generateRequestID(), time.Now().Unix())
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
-<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-	<Bucket>%s</Bucket>
-	<Key>%s</Key>
-	<UploadId>%s</UploadId>
-</InitiateMultipartUploadResult>`, bucket, key, uploadID)
-		return
-	}
-
-	// S3 CompleteMultipartUpload: POST /s3/{bucket}/{key}?uploadId=...
-	if r.URL.Query().Has("uploadId") {
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
-<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-	<Location>%s/s3/%s/%s</Location>
-	<Bucket>%s</Bucket>
-	<Key>%s</Key>
-	<ETag>"completed"</ETag>
-</CompleteMultipartUploadResult>`, g.publicBaseURL, bucket, key, bucket, key)
+	if r.URL.Query().Has("uploads") || r.URL.Query().Has("uploadId") {
+		g.writeError(w, "NotImplemented", "S3 multipart upload is not implemented", http.StatusNotImplemented)
 		return
 	}
 
 	http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 }
 
-// handleGetObject 获取对象
+// handleGetObject 获取对象（服务端代理流式输出，禁止 307 泄露上游 Bot Token URL，并执行私有规则鉴权）
 func (g *Gateway) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	ctx := r.Context()
 
@@ -404,15 +420,107 @@ func (g *Gateway) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
-	// 获取访问 URL
-	accessURL, err := g.mediaService.ResolveAccessURL(ctx, assetID)
-	if err != nil {
-		g.writeError(w, "NotFound", "Asset not found", http.StatusNotFound)
+	asset, err := g.mediaService.GetMeta(ctx, assetID)
+	if err != nil || asset.Status != media.StatusActive {
+		g.writeError(w, "NoSuchKey", "Asset not found", http.StatusNotFound)
 		return
 	}
 
-	// 重定向到实际媒体 URL
-	http.Redirect(w, r, accessURL, http.StatusTemporaryRedirect)
+	if !g.isAssetPublic(asset) && !g.isAuthorized(r) {
+		g.writeError(w, "AccessDenied", "Access Denied (authentication required)", http.StatusForbidden)
+		return
+	}
+
+	streamInfo, err := g.mediaService.StreamAsset(ctx, assetID, nil)
+	if err != nil {
+		g.writeError(w, "InternalError", "Failed to resolve media stream", http.StatusBadGateway)
+		return
+	}
+
+	if streamInfo.IsChunked {
+		w.Header().Set("Content-Type", asset.MIMEType)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", asset.SizeBytes))
+		if asset.SHA256 != nil {
+			w.Header().Set("ETag", "\""+*asset.SHA256+"\"")
+		}
+		if g.isAssetPublic(asset) {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "private, no-cache")
+		}
+		w.WriteHeader(http.StatusOK)
+		for i := 0; i < streamInfo.ChunkCount; i++ {
+			chunkURL, hdrs, rErr := streamInfo.ResolveChunk(ctx, i)
+			if rErr != nil {
+				return
+			}
+			upReq, rErr := http.NewRequestWithContext(ctx, http.MethodGet, chunkURL, nil)
+			if rErr != nil {
+				return
+			}
+			for k, v := range hdrs {
+				upReq.Header.Set(k, v)
+			}
+			resp, rErr := http.DefaultClient.Do(upReq)
+			if rErr != nil {
+				return
+			}
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+				_ = resp.Body.Close()
+				return
+			}
+			_, copyErr := io.Copy(w, resp.Body)
+			_ = resp.Body.Close()
+			if copyErr != nil {
+				return
+			}
+		}
+		return
+	}
+
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodGet, streamInfo.StreamURL, nil)
+	if err != nil {
+		g.writeError(w, "InternalError", "Failed to build upstream request", http.StatusBadGateway)
+		return
+	}
+	for k, v := range streamInfo.Headers {
+		upReq.Header.Set(k, v)
+	}
+	if rng := r.Header.Get("Range"); rng != "" {
+		upReq.Header.Set("Range", rng)
+	}
+
+	resp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		g.writeError(w, "InternalError", "Failed to fetch upstream object", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		g.writeError(w, "NoSuchKey", "Upstream object unavailable", http.StatusBadGateway)
+		return
+	}
+
+	w.Header().Set("Content-Type", asset.MIMEType)
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		w.Header().Set("Content-Range", cr)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	} else {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", asset.SizeBytes))
+	}
+	if asset.SHA256 != nil {
+		w.Header().Set("ETag", "\""+*asset.SHA256+"\"")
+	}
+	if g.isAssetPublic(asset) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 // handleDeleteObject 删除对象
@@ -432,6 +540,12 @@ func (g *Gateway) handleDeleteObject(w http.ResponseWriter, r *http.Request, buc
 		return
 	}
 
+	cleanKey := strings.Trim(key, "/")
+	fullKey := bucket + "/" + cleanKey
+	g.keyMu.Lock()
+	delete(g.keyIndex, fullKey)
+	g.keyMu.Unlock()
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -446,8 +560,13 @@ func (g *Gateway) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 	}
 
 	asset, err := g.mediaService.GetMeta(ctx, assetID)
-	if err != nil {
+	if err != nil || asset.Status != media.StatusActive {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	if !g.isAssetPublic(asset) && !g.isAuthorized(r) {
+		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 
@@ -495,9 +614,11 @@ func (g *Gateway) handleListObjects(w http.ResponseWriter, r *http.Request, buck
 
 	prefix := r.URL.Query().Get("prefix")
 	filter := media.ListFilter{
-		Limit:  limit,
-		Offset: 0,
-		Status: media.StatusActive,
+		Limit:        limit,
+		Offset:       0,
+		Status:       media.StatusActive,
+		OnlyPublic:   !g.isAuthorized(r),
+		PrivateRules: g.privateRules,
 	}
 
 	if prefix != "" {

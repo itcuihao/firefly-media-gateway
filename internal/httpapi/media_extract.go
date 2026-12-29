@@ -76,12 +76,22 @@ type extractFramesRequest struct {
 type extractedFrameItem struct {
 	AtSec     float64 `json:"at_sec"`
 	URL       string  `json:"url"`
+	IsGolden  bool    `json:"is_golden"`
 	SizeBytes int64   `json:"size_bytes"`
 	Format    string  `json:"format"`
 }
 
 type extractFramesResponse struct {
-	Frames []extractedFrameItem `json:"frames"`
+	DurationSec float64              `json:"duration_sec"`
+	Width       int                  `json:"width"`
+	Height      int                  `json:"height"`
+	Frames      []extractedFrameItem `json:"frames"`
+}
+
+type probedVideoMetadata struct {
+	DurationSec float64
+	Width       int
+	Height      int
 }
 
 type clipEncodeParams struct {
@@ -255,14 +265,15 @@ func (s *Server) releaseFFmpegSlot() {
 	}
 }
 
-func probeVideoDuration(ctx context.Context, inputArg, ffmpegHeaders string) (float64, error) {
+func probeVideoMetadata(ctx context.Context, inputArg, ffmpegHeaders string) (probedVideoMetadata, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
 	args := append([]string{"-v", "error"}, ffmpegInputOptions(ffmpegHeaders)...)
 	args = append(args,
-		"-show_entries", "format=duration",
-		"-of", "default=noprint_wrappers=1:nokey=1",
+		"-select_streams", "V:0",
+		"-show_entries", "format=duration:stream=codec_type,width,height,duration",
+		"-of", "json",
 		inputArg,
 	)
 
@@ -270,15 +281,86 @@ func probeVideoDuration(ctx context.Context, inputArg, ffmpegHeaders string) (fl
 	out, err := cmd.Output()
 	if err != nil {
 		if probeCtx.Err() != nil {
-			return 0, probeCtx.Err()
+			return probedVideoMetadata{}, probeCtx.Err()
 		}
-		return 0, fmt.Errorf("ffprobe failed: %w", err)
+		return probedVideoMetadata{}, fmt.Errorf("ffprobe failed: %w", err)
 	}
-	dur, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	var result struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+		Streams []struct {
+			CodecType string `json:"codec_type"`
+			Width     int    `json:"width"`
+			Height    int    `json:"height"`
+			Duration  string `json:"duration"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		return probedVideoMetadata{}, fmt.Errorf("decode ffprobe metadata: %w", err)
+	}
+	if len(result.Streams) == 0 {
+		return probedVideoMetadata{}, fmt.Errorf("no valid primary video stream found")
+	}
+	primary := result.Streams[0]
+	durStr := strings.TrimSpace(primary.Duration)
+	dur, err := strconv.ParseFloat(durStr, 64)
 	if err != nil || dur <= 0 || math.IsNaN(dur) || math.IsInf(dur, 0) {
-		return 0, fmt.Errorf("invalid probed duration: %q", strings.TrimSpace(string(out)))
+		durStr = strings.TrimSpace(result.Format.Duration)
+		dur, err = strconv.ParseFloat(durStr, 64)
+		if err != nil || dur <= 0 || math.IsNaN(dur) || math.IsInf(dur, 0) {
+			return probedVideoMetadata{}, fmt.Errorf("invalid probed duration: %q", durStr)
+		}
 	}
-	return dur, nil
+	return probedVideoMetadata{
+		DurationSec: dur,
+		Width:       primary.Width,
+		Height:      primary.Height,
+	}, nil
+}
+
+func probeVideoDuration(ctx context.Context, inputArg, ffmpegHeaders string) (float64, error) {
+	metadata, err := probeVideoMetadata(ctx, inputArg, ffmpegHeaders)
+	if err != nil {
+		return 0, err
+	}
+	return metadata.DurationSec, nil
+}
+
+func resolveFrameTimestamps(timestamps []float64, duration float64) ([]float64, bool) {
+	useDefaults := len(timestamps) == 0
+	if useDefaults {
+		ranges := [...]float64{0.15, 0.30, 0.50, 0.70, 0.85}
+		timestamps = make([]float64, len(ranges))
+		for i, ratio := range ranges {
+			timestamps[i] = duration * ratio
+		}
+	}
+	maxSec := math.Max(0, duration-0.1)
+	if !useDefaults {
+		resolved := make([]float64, len(timestamps))
+		for i, at := range timestamps {
+			resolved[i] = math.Min(at, maxSec)
+		}
+		return resolved, false
+	}
+
+	// Deduplicate default timestamps at millisecond precision so very short videos (<= 0.1s) don't run duplicate FFmpeg jobs.
+	resolved := make([]float64, 0, len(timestamps))
+	seen := make(map[int64]struct{}, len(timestamps))
+	for _, at := range timestamps {
+		clamped := math.Min(at, maxSec)
+		key := int64(math.Round(clamped * 1000))
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		resolved = append(resolved, clamped)
+	}
+	if len(resolved) == 0 {
+		resolved = append(resolved, 0)
+	}
+	return resolved, true
 }
 
 func defaultClipForDuration(duration float64) (extractClipSpec, error) {
@@ -636,10 +718,6 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.Timestamps) == 0 {
-		s.writeError(w, r, http.StatusBadRequest, "timestamps must contain at least 1 value", nil)
-		return
-	}
 	if len(req.Timestamps) > maxExtractFrames {
 		s.writeError(w, r, http.StatusBadRequest, fmt.Sprintf("too many timestamps: max %d allowed", maxExtractFrames), nil)
 		return
@@ -679,6 +757,29 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.releaseFFmpegSlot()
 	inputArg, ffmpegHeaders := s.videoInput(r, asset)
+	var (
+		metadata             probedVideoMetadata
+		timestamps           []float64
+		useDefaultTimestamps bool
+	)
+	if len(req.Timestamps) == 0 {
+		var probeErr error
+		metadata, probeErr = probeVideoMetadata(r.Context(), inputArg, ffmpegHeaders)
+		if probeErr != nil {
+			s.writeExtractFailure(w, r, http.StatusBadGateway, "failed to probe video duration", probeErr)
+			return
+		}
+		timestamps, useDefaultTimestamps = resolveFrameTimestamps(req.Timestamps, metadata.DurationSec)
+	} else {
+		// Explicit timestamps: probe metadata best-effort so missing duration metadata doesn't break extraction.
+		if probed, probeErr := probeVideoMetadata(r.Context(), inputArg, ffmpegHeaders); probeErr == nil {
+			metadata = probed
+			timestamps, useDefaultTimestamps = resolveFrameTimestamps(req.Timestamps, metadata.DurationSec)
+		} else {
+			timestamps = append([]float64(nil), req.Timestamps...)
+			useDefaultTimestamps = false
+		}
+	}
 
 	workDir, err := os.MkdirTemp("", "ff-frames-*")
 	if err != nil {
@@ -692,9 +793,21 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 		maxWidth = 480
 	}
 
-	results := make([]extractedFrameItem, 0, len(req.Timestamps))
-	paths := make([]string, 0, len(req.Timestamps))
-	for i, ts := range req.Timestamps {
+	goldenIdx := -1
+	if useDefaultTimestamps && len(timestamps) > 0 {
+		targetSec := metadata.DurationSec * 0.30
+		bestDiff := math.MaxFloat64
+		for i, ts := range timestamps {
+			if diff := math.Abs(ts - targetSec); diff < bestDiff {
+				bestDiff = diff
+				goldenIdx = i
+			}
+		}
+	}
+
+	results := make([]extractedFrameItem, 0, len(timestamps))
+	paths := make([]string, 0, len(timestamps))
+	for i, ts := range timestamps {
 		outPath := filepath.Join(workDir, fmt.Sprintf("frame_%d.jpg", i))
 		runErr := runFFmpegExtractFrame(r.Context(), inputArg, ffmpegHeaders, ts, maxWidth, outPath)
 		if runErr != nil {
@@ -711,6 +824,7 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, outPath)
 		results = append(results, extractedFrameItem{
 			AtSec:     roundSec(ts),
+			IsGolden:  i == goldenIdx,
 			SizeBytes: size,
 			Format:    "jpeg",
 		})
@@ -727,7 +841,9 @@ func (s *Server) handleExtractFrames(w http.ResponseWriter, r *http.Request) {
 	for i, mediaURL := range urls {
 		results[i].URL = mediaURL
 	}
-	writeJSON(w, http.StatusOK, extractFramesResponse{Frames: results})
+	writeJSON(w, http.StatusOK, extractFramesResponse{
+		DurationSec: metadata.DurationSec, Width: metadata.Width, Height: metadata.Height, Frames: results,
+	})
 }
 
 func (s *Server) writeExtractResultError(w http.ResponseWriter, r *http.Request, err error) {

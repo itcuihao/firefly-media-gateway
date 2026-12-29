@@ -547,6 +547,94 @@ func (r *PostgresRepository) DeleteChunks(ctx context.Context, assetID string) e
 	return err
 }
 
+func (r *PostgresRepository) CreateAssetWithChunks(ctx context.Context, input media.CreateAssetInput, chunks []media.Chunk) (media.Asset, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return media.Asset{}, fmt.Errorf("begin create asset with chunks tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const q = `
+INSERT INTO media_assets (
+	id, provider, provider_file_id, provider_bucket_or_chat,
+	public_url, mime_type, size_bytes, sha256,
+	project, usage, status, is_chunked
+)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+RETURNING
+	id, provider, provider_file_id, provider_bucket_or_chat,
+	public_url, mime_type, size_bytes, sha256,
+	project, usage, status, created_at, updated_at, deleted_at, is_chunked
+`
+	row := tx.QueryRowContext(ctx, q,
+		input.ID,
+		input.Provider,
+		input.ProviderFileID,
+		nullableString(input.ProviderBucketOrChat),
+		input.PublicURL,
+		input.MIMEType,
+		input.SizeBytes,
+		nullableString(input.SHA256),
+		input.Project,
+		input.Usage,
+		media.StatusActive,
+		input.IsChunked,
+	)
+	asset, err := scanAsset(row)
+	if err != nil {
+		return media.Asset{}, fmt.Errorf("insert media asset: %w", err)
+	}
+
+	if len(chunks) > 0 {
+		const chunkQ = `INSERT INTO media_chunks (asset_id, chunk_index, chunk_file_id) VALUES ($1, $2, $3)`
+		for _, c := range chunks {
+			if _, err := tx.ExecContext(ctx, chunkQ, asset.ID, c.ChunkIndex, c.ChunkFileID); err != nil {
+				return media.Asset{}, fmt.Errorf("save chunk %d: %w", c.ChunkIndex, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return media.Asset{}, fmt.Errorf("commit create asset with chunks tx: %w", err)
+	}
+	return asset, nil
+}
+
+func (r *PostgresRepository) DeleteAssetWithChunks(ctx context.Context, id string) (media.Asset, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return media.Asset{}, fmt.Errorf("begin delete asset with chunks tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM media_chunks WHERE asset_id = $1`, id); err != nil {
+		return media.Asset{}, fmt.Errorf("delete chunk records: %w", err)
+	}
+
+	const q = `
+UPDATE media_assets
+SET status = $2, deleted_at = NOW(), updated_at = NOW()
+WHERE id = $1
+RETURNING
+	id, provider, provider_file_id, provider_bucket_or_chat,
+	public_url, mime_type, size_bytes, sha256,
+	project, usage, status, created_at, updated_at, deleted_at, is_chunked
+`
+	row := tx.QueryRowContext(ctx, q, id, media.StatusDeleted)
+	asset, err := scanAsset(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return media.Asset{}, media.ErrNotFound
+		}
+		return media.Asset{}, fmt.Errorf("mark media deleted: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return media.Asset{}, fmt.Errorf("commit delete asset with chunks tx: %w", err)
+	}
+	return asset, nil
+}
+
 func (r *PostgresRepository) GetActiveBySHA256(ctx context.Context, sha256 string) (media.Asset, error) {
 	const q = `
 SELECT

@@ -203,16 +203,17 @@ function getBotConfig(botConfigs: Map<string, BotConfig>, botName: string): BotC
  * 主上传处理
  */
 async function handleUpload(request: Request, env: Env): Promise<Response> {
-  // 鉴权检查
-  if (env.AUTH_TOKEN) {
-    const authHeader = request.headers.get('Authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return error('Unauthorized', 'UNAUTHORIZED', 401);
-    }
-    const token = authHeader.slice(7);
-    if (token !== env.AUTH_TOKEN) {
-      return error('Invalid auth token', 'FORBIDDEN', 403);
-    }
+  // 鉴权检查（fail-closed：未配置 AUTH_TOKEN 拒绝写入）
+  if (!env.AUTH_TOKEN) {
+    return error('Worker AUTH_TOKEN is not configured', 'AUTH_NOT_CONFIGURED', 503);
+  }
+  const authHeader = request.headers.get('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return error('Unauthorized', 'UNAUTHORIZED', 401);
+  }
+  const token = authHeader.slice(7);
+  if (token !== env.AUTH_TOKEN) {
+    return error('Invalid auth token', 'FORBIDDEN', 403);
   }
 
   // 解析 bot 配置
@@ -364,28 +365,10 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
       timestamp: new Date().toISOString(),
     };
 
-    // 仅在显式请求 include_url=true 时才额外调用 getFile，避免分片上传时成倍增加延迟
+    // 仅在显式请求 include_url=true 时返回 Worker 代理 stream URL（绝不泄露包含 botToken 的 Telegram 原始 URL）
     const reqUrl = new URL(request.url);
     if (reqUrl.searchParams.get('include_url') === 'true') {
-      try {
-        const fileResponse = await fetch(
-          `https://api.telegram.org/bot${botConfig.token}/getFile?file_id=${doc.file_id}`
-        );
-        const fileData = await fileResponse.json() as any;
-        if (fileData.ok && fileData.result.file_path) {
-          response.file_url = `https://api.telegram.org/file/bot${botConfig.token}/${fileData.result.file_path}`;
-          setFilePathCache(doc.file_id, {
-            botName,
-            botToken: botConfig.token,
-            filePath: fileData.result.file_path,
-            mimeType: response.mime_type || 'application/octet-stream',
-            fileSize: response.file_size,
-            expiresAt: Date.now() + FILE_CACHE_TTL_MS,
-          });
-        }
-      } catch {
-        // getFile 失败不影响上传成功
-      }
+      response.file_url = `${reqUrl.protocol}//${reqUrl.host}/stream?file_id=${doc.file_id}`;
     }
 
     return jsonResponse(response, 201);
@@ -403,16 +386,17 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
  * 删除文件（通过删除 Telegram 消息）
  */
 async function handleDeleteFile(request: Request, env: Env): Promise<Response> {
-  // 鉴权检查
-  if (env.AUTH_TOKEN) {
-    const authHeader = request.headers.get('Authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return error('Unauthorized', 'UNAUTHORIZED', 401);
-    }
-    const token = authHeader.slice(7);
-    if (token !== env.AUTH_TOKEN) {
-      return error('Invalid auth token', 'FORBIDDEN', 403);
-    }
+  // 鉴权检查（fail-closed：未配置 AUTH_TOKEN 拒绝写入）
+  if (!env.AUTH_TOKEN) {
+    return error('Worker AUTH_TOKEN is not configured', 'AUTH_NOT_CONFIGURED', 503);
+  }
+  const authHeader = request.headers.get('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return error('Unauthorized', 'UNAUTHORIZED', 401);
+  }
+  const token = authHeader.slice(7);
+  if (token !== env.AUTH_TOKEN) {
+    return error('Invalid auth token', 'FORBIDDEN', 403);
   }
 
   // 解析 bot 配置
@@ -735,10 +719,7 @@ async function handleGetFile(request: Request, env: Env, ctx?: ExecutionContext)
       file_size: fileSize,
     };
 
-    // Debug 模式：额外返回 TG URL（包含 token）
-    if (debugMode) {
-      resp.tg_url = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
-    }
+    // Never expose raw Telegram URLs containing bot tokens in API responses.
 
     const extraHeaders: Record<string, string> = {};
     if (!isPrivate && !debugMode) {
