@@ -22,9 +22,12 @@ type Gateway struct {
 	publicBaseURL string
 	authToken     string
 	privateRules  []string
+	mediaProxy    func(w http.ResponseWriter, r *http.Request, assetID string)
+	httpClient    *http.Client
 
 	keyMu    sync.RWMutex
-	keyIndex map[string]string // exact "{bucket}/{key}" -> active asset ID
+	keyIndex map[string]string // in-memory cache of "{bucket}/{key}" -> active asset ID
+	keyLocks sync.Map          // per-key *sync.Mutex serializing PUT/DELETE on the same (bucket, key)
 }
 
 // NewGateway 创建 S3 网关，支持可选的 authToken
@@ -37,8 +40,21 @@ func NewGateway(svc *media.Service, publicBaseURL string, authToken ...string) *
 		mediaService:  svc,
 		publicBaseURL: strings.TrimRight(publicBaseURL, "/"),
 		authToken:     token,
+		httpClient:    &http.Client{Timeout: 60 * time.Second},
 		keyIndex:      make(map[string]string),
 	}
+}
+
+// SetMediaProxy wires an optional shared binary server (disk cache, Range/206, chunked stream) for S3 GET.
+func (g *Gateway) SetMediaProxy(fn func(w http.ResponseWriter, r *http.Request, assetID string)) {
+	g.mediaProxy = fn
+}
+
+func (g *Gateway) lockKey(fullKey string) func() {
+	muIface, _ := g.keyLocks.LoadOrStore(fullKey, &sync.Mutex{})
+	mu := muIface.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // SetPrivateRules configures private access rules aligned with the REST API.
@@ -314,13 +330,21 @@ func (g *Gateway) resolveAssetID(ctx context.Context, r *http.Request, bucket, k
 		return "", fmt.Errorf("empty key")
 	}
 
-	// 2. 精确查找内存索引中的 (bucket, key) -> latest asset ID
+	// 2. 精确查找持久化映射或内存索引中的 (bucket, key) -> latest asset ID
 	fullKey := bucket + "/" + cleanKey
 	g.keyMu.RLock()
 	indexedID := g.keyIndex[fullKey]
 	g.keyMu.RUnlock()
 	if indexedID != "" {
 		if asset, err := g.mediaService.GetMeta(ctx, indexedID); err == nil && asset.ID != "" && asset.Status == media.StatusActive {
+			return asset.ID, nil
+		}
+	}
+	if persistedID, err := g.mediaService.GetS3Object(ctx, bucket, cleanKey); err == nil && persistedID != "" {
+		if asset, err := g.mediaService.GetMeta(ctx, persistedID); err == nil && asset.ID != "" && asset.Status == media.StatusActive {
+			g.keyMu.Lock()
+			g.keyIndex[fullKey] = asset.ID
+			g.keyMu.Unlock()
 			return asset.ID, nil
 		}
 	}
@@ -356,6 +380,9 @@ func (g *Gateway) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 
 	cleanKey := strings.Trim(key, "/")
 	fullKey := bucket + "/" + cleanKey
+	unlock := g.lockKey(fullKey)
+	defer unlock()
+
 	existingID, _ := g.resolveAssetID(ctx, r, bucket, key)
 
 	// 新版本始终使用独立资产 ID，避免软删除后的主键冲突
@@ -382,7 +409,12 @@ func (g *Gateway) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
-	// 新版本上传成功后更新映射并软删除旧版本
+	// 新版本上传成功后持久化映射并更新内存索引，再软删除旧版本
+	if err := g.mediaService.UpsertS3Object(ctx, bucket, cleanKey, asset.ID); err != nil {
+		_, _ = g.mediaService.Delete(ctx, asset.ID, nil)
+		g.writeError(w, "InternalError", "Failed to persist object key mapping", http.StatusInternalServerError)
+		return
+	}
 	g.keyMu.Lock()
 	g.keyIndex[fullKey] = asset.ID
 	g.keyMu.Unlock()
@@ -431,13 +463,28 @@ func (g *Gateway) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
+	// Prefer shared REST binary server so S3 GET reuses disk cache, Range/206, and chunked streaming.
+	if g.mediaProxy != nil {
+		g.mediaProxy(w, r, assetID)
+		return
+	}
+
 	streamInfo, err := g.mediaService.StreamAsset(ctx, assetID, nil)
 	if err != nil {
 		g.writeError(w, "InternalError", "Failed to resolve media stream", http.StatusBadGateway)
 		return
 	}
 
+	client := g.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+
 	if streamInfo.IsChunked {
+		if streamInfo.ChunkCount <= 0 || streamInfo.ResolveChunk == nil {
+			g.writeError(w, "InternalError", "Invalid media chunk metadata", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", asset.MIMEType)
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", asset.SizeBytes))
 		if asset.SHA256 != nil {
@@ -461,7 +508,7 @@ func (g *Gateway) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 			for k, v := range hdrs {
 				upReq.Header.Set(k, v)
 			}
-			resp, rErr := http.DefaultClient.Do(upReq)
+			resp, rErr := client.Do(upReq)
 			if rErr != nil {
 				return
 			}
@@ -490,7 +537,7 @@ func (g *Gateway) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 		upReq.Header.Set("Range", rng)
 	}
 
-	resp, err := http.DefaultClient.Do(upReq)
+	resp, err := client.Do(upReq)
 	if err != nil {
 		g.writeError(w, "InternalError", "Failed to fetch upstream object", http.StatusBadGateway)
 		return
@@ -527,6 +574,11 @@ func (g *Gateway) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 func (g *Gateway) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	ctx := r.Context()
 
+	cleanKey := strings.Trim(key, "/")
+	fullKey := bucket + "/" + cleanKey
+	unlock := g.lockKey(fullKey)
+	defer unlock()
+
 	assetID, err := g.resolveAssetID(ctx, r, bucket, key)
 	if err != nil {
 		// S3 协议规范：删除不存在的 key 返回 204 No Content
@@ -540,8 +592,7 @@ func (g *Gateway) handleDeleteObject(w http.ResponseWriter, r *http.Request, buc
 		return
 	}
 
-	cleanKey := strings.Trim(key, "/")
-	fullKey := bucket + "/" + cleanKey
+	_ = g.mediaService.DeleteS3Object(ctx, bucket, cleanKey)
 	g.keyMu.Lock()
 	delete(g.keyIndex, fullKey)
 	g.keyMu.Unlock()

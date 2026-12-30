@@ -363,6 +363,75 @@ func TestS3OverwriteAndPrivateRules(t *testing.T) {
 	}
 }
 
+func TestS3OverwritePersistsAcrossRestartAndUsesMediaProxy(t *testing.T) {
+	gw1, svc := setupTestGateway(t, "secret-token")
+	png := createTestPNG()
+
+	// Upload v1
+	req := httptest.NewRequest(http.MethodPut, "/s3/mybucket/app/cover/hero.png", bytes.NewBuffer(png))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("Content-Type", "image/png")
+	rec := httptest.NewRecorder()
+	gw1.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT v1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	v1 := rec.Header().Get("x-amz-version-id")
+
+	// Overwrite v2
+	req = httptest.NewRequest(http.MethodPut, "/s3/mybucket/app/cover/hero.png", bytes.NewBuffer(png))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("Content-Type", "image/png")
+	rec = httptest.NewRecorder()
+	gw1.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT v2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	v2 := rec.Header().Get("x-amz-version-id")
+	if v1 == v2 {
+		t.Fatalf("expected distinct version IDs on overwrite")
+	}
+
+	// Simulate process restart: fresh Gateway with empty in-memory keyIndex sharing the same service/SQLite DB
+	gw2 := NewGateway(svc, "http://localhost:8080", "secret-token")
+	proxiedID := ""
+	gw2.SetMediaProxy(func(w http.ResponseWriter, r *http.Request, assetID string) {
+		proxiedID = assetID
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied"))
+	})
+
+	req = httptest.NewRequest(http.MethodHead, "/s3/mybucket/app/cover/hero.png", nil)
+	rec = httptest.NewRecorder()
+	gw2.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HEAD after restart expected 200, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/s3/mybucket/app/cover/hero.png", nil)
+	rec = httptest.NewRecorder()
+	gw2.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "proxied" || proxiedID != v2 {
+		t.Fatalf("GET after restart expected proxy for %q, got code=%d body=%q id=%q", v2, rec.Code, rec.Body.String(), proxiedID)
+	}
+
+	// Delete removes persisted mapping too
+	req = httptest.NewRequest(http.MethodDelete, "/s3/mybucket/app/cover/hero.png", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	gw2.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE expected 204, got %d", rec.Code)
+	}
+	gw3 := NewGateway(svc, "http://localhost:8080", "secret-token")
+	req = httptest.NewRequest(http.MethodHead, "/s3/mybucket/app/cover/hero.png", nil)
+	rec = httptest.NewRecorder()
+	gw3.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("HEAD after delete+restart expected 404, got %d", rec.Code)
+	}
+}
+
 type roundTripperFunc func(req *http.Request) (*http.Response, error)
 
 func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {

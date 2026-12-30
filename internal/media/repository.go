@@ -49,3 +49,10 @@ type Repository interface {
 	CreateAssetWithChunks(ctx context.Context, input CreateAssetInput, chunks []Chunk) (Asset, error)
 	DeleteAssetWithChunks(ctx context.Context, id string) (Asset, error)
 }
+
+// S3ObjectStore is an optional repository capability for persisting exact (bucket, key) -> asset_id mappings.
+type S3ObjectStore interface {
+	GetS3Object(ctx context.Context, bucket, key string) (string, error)
+	UpsertS3Object(ctx context.Context, bucket, key, assetID string) error
+	DeleteS3Object(ctx context.Context, bucket, key string) error
+}

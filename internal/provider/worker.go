@@ -156,7 +156,9 @@ func (p *WorkerProvider) Upload(ctx context.Context, in UploadInput) (UploadResu
 			return UploadResult{}, fmt.Errorf("build upload request: %w", err)
 		}
 		req.Header.Set("Content-Type", formContentType)
-		req.Header.Set("Authorization", "Bearer "+p.authToken)
+		if p.authToken != "" {
+			req.Header.Set("Authorization", "Bearer "+p.authToken)
+		}
 		req.ContentLength = contentLen
 
 		resp, err := p.client.Do(req)

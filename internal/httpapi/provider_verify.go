@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"firefly-media-gateway/internal/provider"
 )
 
 type verifyRequest struct {
@@ -348,28 +350,40 @@ func (s *Server) handleWorkerVerify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
-			"error": fmt.Sprintf("无法连接到 Cloudflare Worker: %v", err),
+			"error": fmt.Sprintf("无法连接到 Cloudflare Worker: %s", provider.RedactCredentials(err.Error())),
 		})
 		return
 	}
 	defer resp.Body.Close()
 
-	// If token is invalid, Worker returns 401 Unauthorized.
-	// Otherwise, it might return 400 (missing param/invalid ID) or 404 (not found).
-	// Therefore, any status other than 401 indicates valid authorization/connectivity.
-	if resp.StatusCode == http.StatusUnauthorized {
+	// Treat only expected healthy/ping responses (200/400/404) as valid connectivity & auth.
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
 			"error": "鉴权失败: Worker Token 无效 (HTTP 401)",
 		})
 		return
+	case http.StatusForbidden:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"error": "鉴权失败: Worker 拒绝访问 (HTTP 403)",
+		})
+		return
+	case http.StatusOK, http.StatusBadRequest, http.StatusNotFound:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true,
+			"info": map[string]any{
+				"status_code": resp.StatusCode,
+				"url":         url,
+			},
+		})
+		return
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("Worker 返回异常状态 (HTTP %d)", resp.StatusCode),
+		})
+		return
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true,
-		"info": map[string]any{
-			"status_code": resp.StatusCode,
-			"url":         url,
-		},
-	})
 }

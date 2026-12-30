@@ -640,6 +640,33 @@ func (s *Service) invalidateAssetCache(id string) {
 	s.cacheMu.Unlock()
 }
 
+// GetS3Object retrieves a persisted (bucket, key) -> assetID mapping when supported by the repository.
+func (s *Service) GetS3Object(ctx context.Context, bucket, key string) (string, error) {
+	store, ok := s.repo.(S3ObjectStore)
+	if !ok {
+		return "", ErrNotFound
+	}
+	return store.GetS3Object(ctx, bucket, key)
+}
+
+// UpsertS3Object persists a (bucket, key) -> assetID mapping when supported by the repository.
+func (s *Service) UpsertS3Object(ctx context.Context, bucket, key, assetID string) error {
+	store, ok := s.repo.(S3ObjectStore)
+	if !ok {
+		return nil
+	}
+	return store.UpsertS3Object(ctx, bucket, key, assetID)
+}
+
+// DeleteS3Object deletes a persisted (bucket, key) mapping when supported by the repository.
+func (s *Service) DeleteS3Object(ctx context.Context, bucket, key string) error {
+	store, ok := s.repo.(S3ObjectStore)
+	if !ok {
+		return nil
+	}
+	return store.DeleteS3Object(ctx, bucket, key)
+}
+
 func (s *Service) List(ctx context.Context, filter ListFilter) ([]Asset, int, error) {
 	if filter.Limit <= 0 {
 		filter.Limit = 20
@@ -1191,15 +1218,18 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 	}
 	sizeBytes := sess.sizeBytes
 	if st.Size() != sizeBytes {
+		keepSession = false
 		return Asset{}, fmt.Errorf("upload size mismatch: got %d bytes, expected %d bytes", st.Size(), sizeBytes)
 	}
 
 	mimeType, mediaKind, err := normalizeAndValidateMIME(sess.fileName, sess.declaredMIME, sniff)
 	if err != nil {
+		keepSession = false
 		return Asset{}, err
 	}
 
 	if err := validateUploadSize(tmpFile, mimeType, mediaKind, sizeBytes); err != nil {
+		keepSession = false
 		return Asset{}, err
 	}
 
@@ -1219,6 +1249,7 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		}
 	}
 	if expectedSHA != "" && !strings.EqualFold(shaHex, expectedSHA) {
+		keepSession = false
 		return Asset{}, fmt.Errorf("sha256 mismatch: computed %s, expected %s", shaHex, expectedSHA)
 	}
 

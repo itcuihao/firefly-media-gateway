@@ -364,7 +364,7 @@ func TestSingleflightWebPConversion(t *testing.T) {
 			req := httptest.NewRequest("GET", "/api/v1/media/concurrent-img", nil)
 			req.Header.Set("Accept", "image/webp")
 			rr := httptest.NewRecorder()
-			success := srv.tryServeWebPCache(rr, req, "concurrent-img", streamInfo, "public, max-age=31536000, immutable")
+			success := srv.tryServeWebPCache(rr, req, "concurrent-img", streamInfo, "", "public, max-age=31536000, immutable")
 			if !success {
 				t.Errorf("tryServeWebPCache failed")
 			}
@@ -728,6 +728,114 @@ func TestLogsRedactCredentials(t *testing.T) {
 	for _, value := range []string{"secre", "private-signature", "123:", "234:"} {
 		if strings.Contains(logs.String(), value) {
 			t.Fatalf("credential leaked in logs: %s", logs.String())
+		}
+	}
+}
+
+func TestResolveWorkerProviderDoesNotLeakDefaultToken(t *testing.T) {
+	var gotAuth []string
+	var customAuth string
+
+	defaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true,"file_id":"f1","group_id":"g1"}`))
+	}))
+	defer defaultSrv.Close()
+
+	customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		customAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true,"file_id":"f2","group_id":"g2"}`))
+	}))
+	defer customSrv.Close()
+
+	srv := &Server{
+		workerBaseURL:   defaultSrv.URL,
+		workerAuthToken: "server-secret-token",
+	}
+
+	// Custom URL without token must NOT receive server-secret-token
+	reqCustom := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload", nil)
+	reqCustom.Header.Set("X-Worker-Base-URL", customSrv.URL)
+	pCustom := srv.resolveWorkerProvider(reqCustom)
+	if pCustom == nil {
+		t.Fatalf("expected custom worker provider")
+	}
+	_, _ = pCustom.Upload(context.Background(), provider.UploadInput{
+		FileName: "a.txt",
+		MIMEType: "text/plain",
+		Reader:   strings.NewReader("hi"),
+	})
+	if customAuth != "" {
+		t.Fatalf("custom worker URL received leaked auth header: %q", customAuth)
+	}
+
+	// Matching default URL without token MAY inherit server-secret-token
+	reqDefault := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload", nil)
+	reqDefault.Header.Set("X-Worker-Base-URL", defaultSrv.URL+"/")
+	pDefault := srv.resolveWorkerProvider(reqDefault)
+	_, _ = pDefault.Upload(context.Background(), provider.UploadInput{
+		FileName: "b.txt",
+		MIMEType: "text/plain",
+		Reader:   strings.NewReader("hi"),
+	})
+	if len(gotAuth) == 0 || gotAuth[0] != "Bearer server-secret-token" {
+		t.Fatalf("default worker URL expected inherited Bearer token, got %v", gotAuth)
+	}
+}
+
+func TestWebPFallbackStreamsWhenLocalCacheMissing(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x * 2), G: uint8(y * 3), B: 180, A: 255})
+		}
+	}
+	var imgBuf bytes.Buffer
+	if err := png.Encode(&imgBuf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	imgBytes := imgBuf.Bytes()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(imgBytes)
+	}))
+	defer origin.Close()
+
+	repo := &mockRepository{
+		asset: media.Asset{
+			ID:        "webp-fallback",
+			Provider:  "mock",
+			MIMEType:  "image/png",
+			SizeBytes: int64(len(imgBytes)),
+			Status:    media.StatusActive,
+		},
+	}
+	prov := &mockProvider{url: origin.URL}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	dc, err := NewDiskCache(t.TempDir(), 1024*1024, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("new disk cache: %v", err)
+	}
+	srv := &Server{
+		svc:       svc,
+		diskCache: dc,
+		logger:    log.New(io.Discard, "", 0),
+	}
+
+	// Pass empty StreamURL and a missing localOrigPath; convertAndSaveWebP must resolve via svc.StreamAsset
+	outPath, err := srv.convertAndSaveWebP("webp-fallback", media.StreamInfo{
+		TotalBytes: int64(len(imgBytes)),
+		MIMEType:   "image/jpeg",
+	}, filepath.Join(t.TempDir(), "evicted.bin"))
+	if err != nil {
+		t.Fatalf("expected fallback StreamAsset to succeed, got error: %v", err)
+	}
+	if outPath == "" {
+		// WebP may be skipped if original JPEG is smaller; either way fallback succeeded without error.
+		if !srv.skipsWebP("webp-fallback") {
+			t.Fatalf("expected either a cached WebP file or a .skip marker")
 		}
 	}
 }

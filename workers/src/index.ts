@@ -53,7 +53,6 @@ interface GetFileResponse {
   file_id: string;
   bot_name: string;
   stream_url: string;
-  tg_url?: string;  // debug 模式返回
   mime_type: string;
   file_size: number;
 }

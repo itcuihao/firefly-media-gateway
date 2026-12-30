@@ -489,7 +489,19 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusBadRequest, "mediaId is required", nil)
 		return
 	}
+	s.serveAssetBinary(w, r, mediaID, false, false)
+}
 
+// ServeRawAssetBinary serves an already-authorized asset using original bytes, disk cache, Range/206, and chunked streaming.
+func (s *Server) ServeRawAssetBinary(w http.ResponseWriter, r *http.Request, mediaID string) {
+	if mediaID == "" {
+		s.writeError(w, r, http.StatusBadRequest, "mediaId is required", nil)
+		return
+	}
+	s.serveAssetBinary(w, r, mediaID, true, true)
+}
+
+func (s *Server) serveAssetBinary(w http.ResponseWriter, r *http.Request, mediaID string, forceRaw, skipAuth bool) {
 	asset, err := s.svc.GetMeta(r.Context(), mediaID)
 	if err != nil {
 		s.writeDomainError(w, r, err)
@@ -500,7 +512,7 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, media.ErrNotFound)
 		return
 	}
-	if !s.checkAccess(r, asset) {
+	if !skipAuth && !s.checkAccess(r, asset) {
 		s.logger.Printf("[AUTH]  %s %s => 401 unauthorized for private asset %q", r.Method, r.URL.EscapedPath(), mediaID)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
@@ -539,7 +551,7 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	}
 	webpETag := fmt.Sprintf("%q", "webp-"+mediaID)
 
-	compressibleImg := disposition == "inline" && !asset.IsChunked && isCompressibleImage(asset.MIMEType) && r.URL.Query().Get("raw") != "true"
+	compressibleImg := !forceRaw && disposition == "inline" && !asset.IsChunked && isCompressibleImage(asset.MIMEType) && r.URL.Query().Get("raw") != "true"
 	wantsWebP := compressibleImg && clientAcceptsWebP(r)
 	webpPath, hasWebP := "", false
 	if wantsWebP {
@@ -615,14 +627,18 @@ func (s *Server) serveMediaBinary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if wantsWebP {
+		localOrigPath := ""
+		if cached != nil {
+			localOrigPath = cached.Name()
+		}
 		// Explicit ?format=webp converts synchronously; automatic Accept negotiation converts asynchronously
 		// in the background so cold-start requests return the original image with minimal TTFB.
 		if r.URL.Query().Get("format") == "webp" {
-			if s.tryServeWebPCache(w, r, mediaID, streamInfo, cacheControl) {
+			if s.tryServeWebPCache(w, r, mediaID, streamInfo, localOrigPath, cacheControl) {
 				return
 			}
 		} else {
-			s.warmWebPCacheAsync(mediaID, streamInfo)
+			s.warmWebPCacheAsync(mediaID, streamInfo, localOrigPath)
 		}
 		if pendingWebP && !s.skipsWebP(mediaID) {
 			cacheControl = "no-store"
@@ -693,7 +709,7 @@ func (s *Server) serveCachedWebPFile(w http.ResponseWriter, r *http.Request, med
 	http.ServeFile(w, r, cachePath)
 }
 
-func (s *Server) warmWebPCacheAsync(mediaID string, streamInfo media.StreamInfo) {
+func (s *Server) warmWebPCacheAsync(mediaID string, streamInfo media.StreamInfo, localOrigPath string) {
 	_, cachePath, skipPath, legacyPath := s.webpPaths(mediaID)
 	if _, err := os.Stat(skipPath); err == nil {
 		return
@@ -705,17 +721,17 @@ func (s *Server) warmWebPCacheAsync(mediaID string, streamInfo media.StreamInfo)
 		return
 	}
 	go func() {
-		_, _ = s.convertAndSaveWebP(mediaID, streamInfo, "")
+		_, _ = s.convertAndSaveWebP(mediaID, streamInfo, localOrigPath)
 	}()
 }
 
-func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, mediaID string, streamInfo media.StreamInfo, cacheControl string) bool {
+func (s *Server) tryServeWebPCache(w http.ResponseWriter, r *http.Request, mediaID string, streamInfo media.StreamInfo, localOrigPath, cacheControl string) bool {
 	if existing, ok := s.existingWebPPath(mediaID); ok {
 		s.serveCachedWebPFile(w, r, mediaID, existing, cacheControl)
 		return true
 	}
 
-	cachePath, err := s.convertAndSaveWebP(mediaID, streamInfo, "")
+	cachePath, err := s.convertAndSaveWebP(mediaID, streamInfo, localOrigPath)
 	if err != nil {
 		s.logger.Printf("[WEBP] conversion failed for %q: %v", mediaID, provider.RedactCredentials(err.Error()))
 		return false
@@ -780,6 +796,11 @@ func (s *Server) convertAndSaveWebP(mediaID string, streamInfo media.StreamInfo,
 		}
 
 		if len(origData) == 0 {
+			if streamInfo.StreamURL == "" && s.svc != nil {
+				if resolved, rErr := s.svc.StreamAsset(context.Background(), mediaID, nil); rErr == nil {
+					streamInfo = resolved
+				}
+			}
 			if streamInfo.StreamURL == "" {
 				return nil, fmt.Errorf("no local file or stream URL available")
 			}
@@ -1762,22 +1783,29 @@ func (s *Server) resolveWorkerProvider(r *http.Request) provider.StorageProvider
 	}
 	wURL := strings.TrimSpace(r.Header.Get("X-Worker-Base-URL"))
 	wToken := strings.TrimSpace(r.Header.Get("X-Worker-Auth-Token"))
-	if wURL == "" {
-		wURL = s.workerBaseURL
+	defaultURL := strings.TrimRight(strings.TrimSpace(s.workerBaseURL), "/")
+	if defaultURL != "" && !strings.HasPrefix(defaultURL, "http://") && !strings.HasPrefix(defaultURL, "https://") {
+		defaultURL = "https://" + defaultURL
 	}
-	if wToken == "" {
+	isCustomURL := false
+	if wURL == "" {
+		wURL = defaultURL
+	} else {
+		if !strings.HasPrefix(wURL, "http://") && !strings.HasPrefix(wURL, "https://") {
+			wURL = "https://" + wURL
+		}
+		wURL = strings.TrimRight(wURL, "/")
+		if wURL != defaultURL {
+			isCustomURL = true
+		}
+	}
+	// Never leak the server's configured Worker token to a custom client-supplied URL.
+	if wToken == "" && !isCustomURL {
 		wToken = s.workerAuthToken
 	}
 	if wURL == "" {
 		return nil
 	}
-
-	// Sanitize URL and prepends https:// if missing
-	wURL = strings.TrimSpace(wURL)
-	if !strings.HasPrefix(wURL, "http://") && !strings.HasPrefix(wURL, "https://") {
-		wURL = "https://" + wURL
-	}
-	wURL = strings.TrimRight(wURL, "/")
 
 	cacheKey := wURL + "|" + wToken
 	if cached, ok := s.workerProviders.Load(cacheKey); ok {

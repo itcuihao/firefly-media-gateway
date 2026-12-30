@@ -63,6 +63,7 @@ func main() {
 	// 创建 S3 Gateway（可选）
 	s3Gateway := s3.NewGateway(svc, cfg.PublicBaseURL, cfg.AuthToken)
 	s3Gateway.SetPrivateRules(cfg.PrivateRules)
+	s3Gateway.SetMediaProxy(h.ServeRawAssetBinary)
 
 	// 组合处理器
 	restHandler := h.Handler()
@@ -123,6 +124,10 @@ func openRepository(ctx context.Context, cfg config.Config, logger *log.Logger) 
 		// 500 (observed on the projects/usages endpoints after ~15min).
 		db.SetConnMaxLifetime(5 * time.Minute)
 		db.SetConnMaxIdleTime(2 * time.Minute)
+		if err := storage.EnsurePostgresS3Schema(ctx, db); err != nil {
+			db.Close()
+			return nil, nil, err
+		}
 		return db, storage.NewPostgresRepository(db), nil
 	case "sqlite":
 		if err := ensureSQLiteDir(cfg.DatabaseURL); err != nil {

@@ -51,6 +51,16 @@ CREATE INDEX IF NOT EXISTS idx_media_assets_project ON media_assets(project);
 CREATE INDEX IF NOT EXISTS idx_media_assets_created_at ON media_assets(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_media_assets_is_chunked ON media_assets(is_chunked);
 CREATE INDEX IF NOT EXISTS idx_media_assets_sha256 ON media_assets(sha256);
+
+CREATE TABLE IF NOT EXISTS s3_objects (
+    bucket TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    asset_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (bucket, object_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_s3_objects_asset_id ON s3_objects(asset_id);
 `
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("ensure sqlite schema: %w", err)
@@ -636,6 +646,39 @@ RETURNING
 		return media.Asset{}, fmt.Errorf("commit delete asset with chunks tx: %w", err)
 	}
 	return asset, nil
+}
+
+func (r *SQLiteRepository) GetS3Object(ctx context.Context, bucket, key string) (string, error) {
+	const q = `SELECT asset_id FROM s3_objects WHERE bucket = ? AND object_key = ?`
+	var assetID string
+	if err := r.db.QueryRowContext(ctx, q, bucket, key).Scan(&assetID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", media.ErrNotFound
+		}
+		return "", fmt.Errorf("get s3 object mapping: %w", err)
+	}
+	return assetID, nil
+}
+
+func (r *SQLiteRepository) UpsertS3Object(ctx context.Context, bucket, key, assetID string) error {
+	const q = `
+INSERT INTO s3_objects (bucket, object_key, asset_id, updated_at)
+VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+ON CONFLICT (bucket, object_key) DO UPDATE
+SET asset_id = excluded.asset_id, updated_at = CURRENT_TIMESTAMP
+`
+	if _, err := r.db.ExecContext(ctx, q, bucket, key, assetID); err != nil {
+		return fmt.Errorf("upsert s3 object mapping: %w", err)
+	}
+	return nil
+}
+
+func (r *SQLiteRepository) DeleteS3Object(ctx context.Context, bucket, key string) error {
+	const q = `DELETE FROM s3_objects WHERE bucket = ? AND object_key = ?`
+	if _, err := r.db.ExecContext(ctx, q, bucket, key); err != nil {
+		return fmt.Errorf("delete s3 object mapping: %w", err)
+	}
+	return nil
 }
 
 func (r *SQLiteRepository) GetActiveBySHA256(ctx context.Context, sha256 string) (media.Asset, error) {

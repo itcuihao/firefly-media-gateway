@@ -740,3 +740,54 @@ func Ping(ctx context.Context, db *sql.DB) error {
 	}
 	return nil
 }
+
+func EnsurePostgresS3Schema(ctx context.Context, db *sql.DB) error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS s3_objects (
+    bucket VARCHAR(128) NOT NULL,
+    object_key TEXT NOT NULL,
+    asset_id UUID NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (bucket, object_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_s3_objects_asset_id ON s3_objects(asset_id);
+`
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("ensure postgres s3 schema: %w", err)
+	}
+	return nil
+}
+
+func (r *PostgresRepository) GetS3Object(ctx context.Context, bucket, key string) (string, error) {
+	const q = `SELECT asset_id::text FROM s3_objects WHERE bucket = $1 AND object_key = $2`
+	var assetID string
+	if err := r.db.QueryRowContext(ctx, q, bucket, key).Scan(&assetID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", media.ErrNotFound
+		}
+		return "", fmt.Errorf("get s3 object mapping: %w", err)
+	}
+	return strings.ReplaceAll(assetID, "-", ""), nil
+}
+
+func (r *PostgresRepository) UpsertS3Object(ctx context.Context, bucket, key, assetID string) error {
+	const q = `
+INSERT INTO s3_objects (bucket, object_key, asset_id, updated_at)
+VALUES ($1, $2, $3, NOW())
+ON CONFLICT (bucket, object_key) DO UPDATE
+SET asset_id = EXCLUDED.asset_id, updated_at = NOW()
+`
+	if _, err := r.db.ExecContext(ctx, q, bucket, key, assetID); err != nil {
+		return fmt.Errorf("upsert s3 object mapping: %w", err)
+	}
+	return nil
+}
+
+func (r *PostgresRepository) DeleteS3Object(ctx context.Context, bucket, key string) error {
+	const q = `DELETE FROM s3_objects WHERE bucket = $1 AND object_key = $2`
+	if _, err := r.db.ExecContext(ctx, q, bucket, key); err != nil {
+		return fmt.Errorf("delete s3 object mapping: %w", err)
+	}
+	return nil
+}

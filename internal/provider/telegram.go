@@ -27,8 +27,9 @@ func RedactCredentials(message string) string {
 
 // The URL in net/http errors includes the bot token. Keep the underlying cause for errors.Is.
 func telegramRequestError(err error) error {
-	if e, ok := err.(*url.Error); ok {
-		err = e.Err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
 	}
 	if msg := RedactCredentials(err.Error()); msg != err.Error() {
 		return errors.New(msg)
