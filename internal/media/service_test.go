@@ -639,3 +639,64 @@ func TestUploadChunkedPrefersProviderError(t *testing.T) {
 		t.Fatalf("got err=%v, provider calls=%d", err, p.calls.Load())
 	}
 }
+
+type failOnceProvider struct {
+	failed atomic.Bool
+}
+
+func (p *failOnceProvider) Name() string { return "mock" }
+func (p *failOnceProvider) Upload(ctx context.Context, in provider.UploadInput) (provider.UploadResult, error) {
+	if p.failed.CompareAndSwap(false, true) {
+		return provider.UploadResult{}, context.Canceled
+	}
+	return provider.UploadResult{ProviderFileID: "ok-file"}, nil
+}
+func (p *failOnceProvider) Delete(context.Context, string, *string) error { return nil }
+func (p *failOnceProvider) GetAccess(context.Context, string, *string) (provider.AccessResult, error) {
+	return provider.AccessResult{URL: "http://example.test/ok"}, nil
+}
+
+func TestCompleteChunkedUploadRetainsSessionOnTransientError(t *testing.T) {
+	repo := &fakeRepository{}
+	prov := &failOnceProvider{}
+	svc := NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+
+	// Missing session returns dedicated ErrUploadSessionNotFound
+	if _, _, err := svc.WriteUploadChunk(context.Background(), "missing-id", 0, bytes.NewReader([]byte("x"))); !errors.Is(err, ErrUploadSessionNotFound) {
+		t.Fatalf("expected ErrUploadSessionNotFound on WriteUploadChunk, got %v", err)
+	}
+	if _, err := svc.CompleteChunkedUpload(context.Background(), "missing-id", nil); !errors.Is(err, ErrUploadSessionNotFound) {
+		t.Fatalf("expected ErrUploadSessionNotFound on CompleteChunkedUpload, got %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("a"), 256)
+	initOut, err := svc.InitChunkedUpload(context.Background(), InitUploadInput{
+		Project:          "default",
+		Usage:            "file",
+		FileName:         "note.txt",
+		DeclaredMIMEType: "text/plain",
+		SizeBytes:        int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, _, err := svc.WriteUploadChunk(context.Background(), initOut.UploadID, 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("write chunk failed: %v", err)
+	}
+
+	// First complete fails with context.Canceled -> session MUST remain alive
+	if _, err := svc.CompleteChunkedUpload(context.Background(), initOut.UploadID, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on first complete, got %v", err)
+	}
+
+	// Second complete retries immediately and succeeds without re-uploading chunks
+	asset, err := svc.CompleteChunkedUpload(context.Background(), initOut.UploadID, nil)
+	if err != nil || asset.ProviderFileID != "ok-file" {
+		t.Fatalf("expected retry complete to succeed, got asset=%+v err=%v", asset, err)
+	}
+
+	// After success, session is cleaned up
+	if _, err := svc.CompleteChunkedUpload(context.Background(), initOut.UploadID, nil); !errors.Is(err, ErrUploadSessionNotFound) {
+		t.Fatalf("expected session cleaned up after success, got %v", err)
+	}
+}

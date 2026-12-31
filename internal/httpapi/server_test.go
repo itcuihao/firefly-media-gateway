@@ -839,3 +839,23 @@ func TestWebPFallbackStreamsWhenLocalCacheMissing(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteDomainErrorSessionNotFoundAndCanceledStatus(t *testing.T) {
+	srv := &Server{logger: log.New(io.Discard, "", 0)}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload/abc/complete", nil)
+	rr := httptest.NewRecorder()
+	srv.writeDomainError(rr, req, media.ErrUploadSessionNotFound)
+	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "upload session not found or expired") {
+		t.Fatalf("unexpected session-not-found response: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledReq := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload/abc/complete", nil).WithContext(ctx)
+	rw := &responseWriter{ResponseWriter: httptest.NewRecorder(), statusCode: http.StatusOK}
+	srv.writeDomainError(rw, canceledReq, context.Canceled)
+	if rw.statusCode != 499 {
+		t.Fatalf("expected canceled request log status 499, got %d", rw.statusCode)
+	}
+}

@@ -212,6 +212,7 @@ function sendXhrWithProgress<T = any>(options: {
   body: Document | XMLHttpRequestBodyInit | null
   onUploadProgress?: (loaded: number, total: number) => void
   signal?: AbortSignal
+  timeoutMs?: number
 }): Promise<T> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -221,6 +222,9 @@ function sendXhrWithProgress<T = any>(options: {
 
     const xhr = new XMLHttpRequest()
     xhr.open(options.method, options.url, true)
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      xhr.timeout = options.timeoutMs
+    }
 
     for (const [k, v] of Object.entries(options.headers)) {
       xhr.setRequestHeader(k, v)
@@ -261,6 +265,11 @@ function sendXhrWithProgress<T = any>(options: {
     xhr.onerror = () => {
       options.signal?.removeEventListener('abort', onAbort)
       reject(new ApiError('网络传输错误，请检查网络连接', 0))
+    }
+
+    xhr.ontimeout = () => {
+      options.signal?.removeEventListener('abort', onAbort)
+      reject(new ApiError('上传请求超时，请检查网络', 408))
     }
 
     xhr.send(options.body)
@@ -422,6 +431,7 @@ export async function uploadMediaWithProgress(options: {
             },
             body: blob,
             signal,
+            timeoutMs: 120_000,
             onUploadProgress: (loaded) => {
               chunkLoaded[index] = loaded
               reportProgress(index)
@@ -432,7 +442,17 @@ export async function uploadMediaWithProgress(options: {
           reportProgress(index)
           return
         } catch (err: any) {
-          if (signal?.aborted || err?.status === 499 || attempt === maxAttempts) {
+          const nonRetryable =
+            signal?.aborted ||
+            err?.status === 499 ||
+            err?.status === 400 ||
+            err?.status === 401 ||
+            err?.status === 403 ||
+            err?.status === 404 ||
+            err?.status === 413 ||
+            err?.status === 415 ||
+            err?.status === 422
+          if (nonRetryable || attempt === maxAttempts) {
             throw err
           }
           chunkLoaded[index] = 0
@@ -462,13 +482,43 @@ export async function uploadMediaWithProgress(options: {
       totalChunks,
     })
 
-    const asset = await apiRequest<MediaAsset>(
-      `/api/v1/media/upload/${encodeURIComponent(uploadId)}/complete`,
-      {
-        method: 'POST',
-        signal,
+    let asset: MediaAsset | null = null
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        asset = await apiRequest<MediaAsset>(
+          `/api/v1/media/upload/${encodeURIComponent(uploadId)}/complete`,
+          {
+            method: 'POST',
+            signal,
+          }
+        )
+        break
+      } catch (err: any) {
+        const transient =
+          err?.status === 0 ||
+          err?.status === 408 ||
+          err?.status === 502 ||
+          err?.status === 503 ||
+          err?.status === 504 ||
+          err?.status === 524
+        if (signal?.aborted || err?.status === 499 || !transient || attempt === 2) {
+          throw err
+        }
+        onProgress?.({
+          percent: 97,
+          loadedBytes: totalBytes,
+          totalBytes,
+          speedBps: calcSpeed(totalBytes),
+          stage: '合成连接中断，正在自动重试...',
+          chunkIndex: totalChunks,
+          totalChunks,
+        })
+        await new Promise((r) => setTimeout(r, 1500))
       }
-    )
+    }
+    if (!asset) {
+      throw new ApiError('服务端合成响应为空', 500)
+    }
 
     onProgress?.({
       percent: 100,

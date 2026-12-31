@@ -1254,9 +1254,14 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled:
-		// Client closed connection (request context canceled). No need to return 500.
+		// Client closed connection (request context canceled). Mark log status as 499 instead of default 200.
+		if rw, ok := w.(*responseWriter); ok {
+			rw.statusCode = 499
+		}
 		s.logger.Printf("[WARN]  %s %s => client closed connection (context canceled)", r.Method, r.URL.EscapedPath())
 		return
+	case errors.Is(err, media.ErrUploadSessionNotFound):
+		s.writeError(w, r, http.StatusNotFound, "upload session not found or expired", err)
 	case errors.Is(err, media.ErrNotFound):
 		s.writeError(w, r, http.StatusNotFound, "media not found", err)
 	case errors.Is(err, media.ErrInvalidFileType):

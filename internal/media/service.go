@@ -1049,7 +1049,7 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 	sess, ok := s.uploadSessions[uploadID]
 	s.sessionsMu.Unlock()
 	if !ok {
-		return 0, 0, ErrNotFound
+		return 0, 0, ErrUploadSessionNotFound
 	}
 
 	if chunkIndex < 0 || chunkIndex >= sess.totalChunks {
@@ -1156,7 +1156,7 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 	sess, ok := s.uploadSessions[uploadID]
 	s.sessionsMu.Unlock()
 	if !ok {
-		return Asset{}, ErrNotFound
+		return Asset{}, ErrUploadSessionNotFound
 	}
 
 	sess.mu.Lock()
@@ -1253,15 +1253,12 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		return Asset{}, fmt.Errorf("sha256 mismatch: computed %s, expected %s", shaHex, expectedSHA)
 	}
 
-	// Session integrity checks passed; finalize and clean up session when this call exits.
-	keepSession = false
-
 	usage := sess.usage
 	if usage == "" {
 		usage = defaultUsageByMediaKind(mediaKind)
 	}
 
-	return s.finishUpload(ctx, p, UploadRequest{
+	asset, err := s.finishUpload(ctx, p, UploadRequest{
 		Project:             sess.project,
 		Usage:               usage,
 		FileName:            sess.fileName,
@@ -1270,6 +1267,16 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		OverrideProvider:    overrideProvider,
 		Prepared:            &PreparedUpload{TmpFile: tmpFile, SizeBytes: sizeBytes, SHA256: shaHex, Sniff: sniff},
 	}, mimeType, mediaKind)
+	if err != nil {
+		// Retain the validated session and temp file on transient/canceled/upstream failures so /complete can retry without re-uploading chunks.
+		if errors.Is(err, ErrFileTooLarge) || errors.Is(err, ErrInvalidFileType) {
+			keepSession = false
+		}
+		return Asset{}, err
+	}
+
+	keepSession = false
+	return asset, nil
 }
 
 func persistUpload(src io.Reader) (*os.File, int64, string, []byte, error) {
