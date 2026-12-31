@@ -700,3 +700,74 @@ func TestCompleteChunkedUploadRetainsSessionOnTransientError(t *testing.T) {
 		t.Fatalf("expected session cleaned up after success, got %v", err)
 	}
 }
+
+func TestDecoupledClientChunkSizeAndAsyncComplete(t *testing.T) {
+	repo := &fakeRepository{}
+	prov := &fakeProvider{}
+	svc := NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	svc.SetTempDir(t.TempDir())
+
+	// 12 MiB file -> 3 client chunks (5 + 5 + 2 MiB), 1 storage chunk (<= 15 MiB)
+	const totalSize = 12 * 1024 * 1024
+	initOut, err := svc.InitChunkedUpload(context.Background(), InitUploadInput{
+		Project:          "default",
+		Usage:            "scene",
+		FileName:         "small.mp4",
+		DeclaredMIMEType: "video/mp4",
+		SizeBytes:        totalSize,
+	})
+	if err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if initOut.ChunkSize != 5*1024*1024 {
+		t.Fatalf("expected 5 MiB client chunk size, got %d", initOut.ChunkSize)
+	}
+	if initOut.TotalChunks != 3 {
+		t.Fatalf("expected 3 client chunks for 12 MiB file, got %d", initOut.TotalChunks)
+	}
+
+	payload := bytes.Repeat([]byte{0x42}, totalSize)
+	for i := 0; i < initOut.TotalChunks; i++ {
+		start := int64(i) * initOut.ChunkSize
+		end := start + initOut.ChunkSize
+		if end > totalSize {
+			end = totalSize
+		}
+		if _, _, err := svc.WriteUploadChunk(context.Background(), initOut.UploadID, i, bytes.NewReader(payload[start:end])); err != nil {
+			t.Fatalf("write client chunk %d failed: %v", i, err)
+		}
+	}
+
+	st, err := svc.StartCompleteChunkedUpload(initOut.UploadID, nil)
+	if err != nil {
+		t.Fatalf("StartCompleteChunkedUpload failed: %v", err)
+	}
+	if st.Status != UploadStatusProcessing {
+		t.Fatalf("expected processing status, got %q", st.Status)
+	}
+
+	// Poll until completed
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = svc.GetUploadSessionStatus(initOut.UploadID)
+		if err != nil {
+			t.Fatalf("GetUploadSessionStatus failed: %v", err)
+		}
+		if st.Status == UploadStatusCompleted {
+			break
+		}
+		if st.Status == UploadStatusFailed {
+			t.Fatalf("async complete failed: %s", st.Error)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st.Status != UploadStatusCompleted || st.Asset == nil {
+		t.Fatalf("expected completed asset, got %+v", st)
+	}
+
+	// Calling StartCompleteChunkedUpload again is idempotent
+	st2, err := svc.StartCompleteChunkedUpload(initOut.UploadID, nil)
+	if err != nil || st2.Status != UploadStatusCompleted || st2.Asset == nil || st2.Asset.ID != st.Asset.ID {
+		t.Fatalf("expected idempotent completed status, got %+v err=%v", st2, err)
+	}
+}

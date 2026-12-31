@@ -859,3 +859,59 @@ func TestWriteDomainErrorSessionNotFoundAndCanceledStatus(t *testing.T) {
 		t.Fatalf("expected canceled request log status 499, got %d", rw.statusCode)
 	}
 }
+
+func TestAsyncCompleteEndpointAndHealthStartedAt(t *testing.T) {
+	repo := &mockRepository{}
+	prov := &mockProvider{url: "http://mock.url"}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	svc.SetTempDir(t.TempDir())
+	srv := NewServer(svc, "test-token", "", "", "", "http://localhost:8080", nil, "sqlite", "direct", "test-commit", log.New(io.Discard, "", 0))
+	handler := srv.Handler()
+
+	// Health exposes started_at
+	hReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	hRR := httptest.NewRecorder()
+	handler.ServeHTTP(hRR, hReq)
+	if hRR.Code != http.StatusOK || !strings.Contains(hRR.Body.String(), `"started_at"`) {
+		t.Fatalf("expected health started_at, got %d %s", hRR.Code, hRR.Body.String())
+	}
+
+	// Init -> chunk -> complete?async=true -> poll /status
+	initOut, err := svc.InitChunkedUpload(context.Background(), media.InitUploadInput{
+		Project:          "default",
+		Usage:            "file",
+		FileName:         "async.txt",
+		DeclaredMIMEType: "text/plain",
+		SizeBytes:        128,
+	})
+	if err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, _, err := svc.WriteUploadChunk(context.Background(), initOut.UploadID, 0, bytes.NewReader(bytes.Repeat([]byte("z"), 128))); err != nil {
+		t.Fatalf("write chunk failed: %v", err)
+	}
+
+	cReq := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload/"+initOut.UploadID+"/complete?async=true", nil)
+	cReq.Header.Set("Authorization", "Bearer test-token")
+	cRR := httptest.NewRecorder()
+	handler.ServeHTTP(cRR, cReq)
+	if cRR.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for async complete, got %d: %s", cRR.Code, cRR.Body.String())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sReq := httptest.NewRequest(http.MethodGet, "/api/v1/media/upload/"+initOut.UploadID+"/status", nil)
+		sReq.Header.Set("Authorization", "Bearer test-token")
+		sRR := httptest.NewRecorder()
+		handler.ServeHTTP(sRR, sReq)
+		if sRR.Code != http.StatusOK {
+			t.Fatalf("expected 200 on status poll, got %d: %s", sRR.Code, sRR.Body.String())
+		}
+		if strings.Contains(sRR.Body.String(), `"status":"completed"`) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for async upload completion")
+}

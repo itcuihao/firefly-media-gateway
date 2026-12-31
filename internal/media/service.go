@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,9 +17,11 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"firefly-media-gateway/internal/provider"
@@ -33,10 +36,12 @@ const (
 	minImageSizeBytes        int64 = 100                // 100 bytes minimum to reject 1x1 transparent dummy PNGs (e.g. 67B) and empty files
 	maxImageSizeBytes        int64 = 10 * 1024 * 1024   // 10MB for images
 	maxVideoSizeBytes        int64 = 2000 * 1024 * 1024 // 2GB limit for videos
-	maxAudioSizeBytes        int64 = 50 * 1024 * 1024   // 50MB for audio
-	maxFileSizeBytes         int64 = 500 * 1024 * 1024  // 500MB for generic files
-	chunkSize                int64 = 15 * 1024 * 1024   // 15MB per chunk (under Telegram download limit of 20MB)
-	maxFastStartMP4SizeBytes int64 = 32 * 1024 * 1024   // Skip in-memory qt-faststart above 32MB to avoid OOM
+	maxAudioSizeBytes        int64 = 50 * 1024 * 1024  // 50MB for audio
+	maxFileSizeBytes         int64 = 500 * 1024 * 1024 // 500MB for generic files
+	clientChunkSize                int64 = 5 * 1024 * 1024   // 5MB per client upload chunk (resilient under weak mobile networks & CF 100s timeout)
+	chunkSize                      int64 = 15 * 1024 * 1024  // 15MB per storage chunk (under Telegram download limit of 20MB)
+	maxFastStartMP4SizeBytes       int64 = 32 * 1024 * 1024  // Fallback limit for in-memory qt-faststart when ffmpeg is absent
+	maxFFmpegFastStartMP4SizeBytes int64 = 500 * 1024 * 1024 // Streaming ffmpeg faststart cap (zero RAM bloat, bounded disk)
 
 	accessCacheTTL   = 45 * time.Minute
 	metaCacheTTL     = 15 * time.Minute
@@ -58,23 +63,47 @@ type cachedChunksEntry struct {
 	expiresAt time.Time
 }
 
+const (
+	UploadStatusUploading  = "uploading"
+	UploadStatusProcessing = "processing"
+	UploadStatusCompleted  = "completed"
+	UploadStatusFailed     = "failed"
+)
+
+type UploadSessionStatus struct {
+	UploadID           string `json:"uploadId"`
+	Status             string `json:"status"`
+	ReceivedChunks     int    `json:"receivedChunks"`
+	TotalChunks        int    `json:"totalChunks"`
+	StorageChunksDone  int    `json:"storageChunksDone,omitempty"`
+	StorageChunksTotal int    `json:"storageChunksTotal,omitempty"`
+	Asset              *Asset `json:"asset,omitempty"`
+	Error              string `json:"error,omitempty"`
+}
+
 type uploadSession struct {
-	mu             sync.Mutex
-	id             string
-	project        string
-	usage          string
-	fileName       string
-	declaredMIME   string
-	expectedSHA256 string
-	SkipResize     bool
-	sizeBytes      int64
-	totalChunks    int
-	tmpFile        *os.File
-	sniff          []byte
-	singleChunkSHA string
-	received       map[int]bool
-	completing     bool
-	createdAt      time.Time
+	mu                 sync.Mutex
+	id                 string
+	project            string
+	usage              string
+	fileName           string
+	declaredMIME       string
+	expectedSHA256     string
+	SkipResize         bool
+	sizeBytes          int64
+	clientChunkSize    int64
+	totalChunks        int
+	tmpFile            *os.File
+	sniff              []byte
+	singleChunkSHA     string
+	received           map[int]bool
+	completing         bool
+	status             string
+	storageChunksDone  int
+	storageChunksTotal int
+	asset              *Asset
+	errMsg             string
+	createdAt          time.Time
 }
 
 type PreparedUpload struct {
@@ -135,6 +164,7 @@ type UploadRequest struct {
 	IsMember            bool // Deprecated: preserved for backward compatibility; all uploads auto-chunk
 	SkipResize          bool // Skip automatic cover resize/compression when true
 	OverrideProvider    provider.StorageProvider
+	onChunkProgress     func(done, total int)
 }
 
 type Service struct {
@@ -143,7 +173,9 @@ type Service struct {
 	defaultProvider   string
 	publicBaseURL     string
 	uploadConcurrency int
+	tempDir           string
 	onSingleUpload    func(asset Asset, file *os.File)
+	onVideoUpload     func(asset Asset, file *os.File)
 
 	cacheMu     sync.RWMutex
 	accessCache map[string]cachedAccessEntry
@@ -174,10 +206,31 @@ func (s *Service) SetUploadConcurrency(c int) {
 	}
 }
 
+// SetTempDir configures the directory for upload session temporary files (e.g. on persistent data volume).
+func (s *Service) SetTempDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		s.tempDir = ""
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("create upload temp dir %q failed, falling back to system temp: %v", dir, err)
+		s.tempDir = ""
+		return
+	}
+	s.tempDir = dir
+}
+
 // SetOnSingleUpload registers a hook invoked synchronously after a single-file upload succeeds,
 // while the local temporary file is still available on disk (useful for warming local SSD/WebP caches).
 func (s *Service) SetOnSingleUpload(fn func(asset Asset, file *os.File)) {
 	s.onSingleUpload = fn
+}
+
+// SetOnVideoUpload registers a hook invoked synchronously after a video upload (single or chunked) succeeds,
+// while the local temporary file is still available on disk (e.g. for zero-origin poster frame extraction).
+func (s *Service) SetOnVideoUpload(fn func(asset Asset, file *os.File)) {
+	s.onVideoUpload = fn
 }
 
 func defaultUsageByMediaKind(kind string) string {
@@ -417,6 +470,9 @@ func (s *Service) uploadSingle(ctx context.Context, p provider.StorageProvider, 
 			s.onSingleUpload(asset, tmpFile)
 		}
 	}
+	if s.onVideoUpload != nil && strings.HasPrefix(strings.ToLower(mimeType), "video/") {
+		s.onVideoUpload(asset, tmpFile)
+	}
 
 	return asset, nil
 }
@@ -453,6 +509,7 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 	close(taskCh)
 
 	var wg sync.WaitGroup
+	var completedCount atomic.Int32
 	ctxWorker, cancelWorker := context.WithCancel(ctx)
 	defer cancelWorker()
 
@@ -484,6 +541,10 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 					resCh <- chunkResult{index: task.index, err: uploadErr}
 					cancelWorker()
 					return
+				}
+
+				if req.onChunkProgress != nil {
+					req.onChunkProgress(int(completedCount.Add(1)), chunkCount)
 				}
 
 				resCh <- chunkResult{
@@ -547,6 +608,10 @@ func (s *Service) uploadChunked(ctx context.Context, p provider.StorageProvider,
 	}, chunks)
 	if err != nil {
 		return Asset{}, fmt.Errorf("save media metadata and chunks failed: %w", err)
+	}
+
+	if s.onVideoUpload != nil && strings.HasPrefix(strings.ToLower(mimeType), "video/") {
+		s.onVideoUpload(asset, tmpFile)
 	}
 
 	return asset, nil
@@ -877,8 +942,18 @@ func (s *Service) cleanupExpiredSessionsLocked() {
 	now := time.Now()
 	for id, sess := range s.uploadSessions {
 		if now.Sub(sess.createdAt) > sessionExpireTTL {
-			_ = sess.tmpFile.Close()
-			_ = os.Remove(sess.tmpFile.Name())
+			sess.mu.Lock()
+			if sess.status == UploadStatusProcessing {
+				sess.mu.Unlock()
+				continue
+			}
+			tmp := sess.tmpFile
+			sess.tmpFile = nil
+			sess.mu.Unlock()
+			if tmp != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmp.Name())
+			}
 			delete(s.uploadSessions, id)
 		}
 	}
@@ -1001,12 +1076,12 @@ func (s *Service) InitChunkedUpload(ctx context.Context, in InitUploadInput) (In
 		}
 	}
 
-	tmpFile, err := os.CreateTemp("", "media-session-*")
+	tmpFile, err := os.CreateTemp(s.tempDir, "media-session-*")
 	if err != nil {
 		return InitUploadOutput{}, fmt.Errorf("create upload session file: %w", err)
 	}
 
-	totalChunks := int((in.SizeBytes + chunkSize - 1) / chunkSize)
+	totalChunks := int((in.SizeBytes + clientChunkSize - 1) / clientChunkSize)
 	if totalChunks <= 0 {
 		totalChunks = 1
 	}
@@ -1017,18 +1092,20 @@ func (s *Service) InitChunkedUpload(ctx context.Context, in InitUploadInput) (In
 		expectedSHA = ""
 	}
 	sess := &uploadSession{
-		id:             uploadID,
-		project:        project,
-		usage:          usage,
-		fileName:       fileName,
-		declaredMIME:   in.DeclaredMIMEType,
-		expectedSHA256: expectedSHA,
-		SkipResize:     in.SkipResize,
-		sizeBytes:      in.SizeBytes,
-		totalChunks:    totalChunks,
-		tmpFile:        tmpFile,
-		received:       make(map[int]bool, totalChunks),
-		createdAt:      time.Now(),
+		id:              uploadID,
+		project:         project,
+		usage:           usage,
+		fileName:        fileName,
+		declaredMIME:    in.DeclaredMIMEType,
+		expectedSHA256:  expectedSHA,
+		SkipResize:      in.SkipResize,
+		sizeBytes:       in.SizeBytes,
+		clientChunkSize: clientChunkSize,
+		totalChunks:     totalChunks,
+		tmpFile:         tmpFile,
+		received:        make(map[int]bool, totalChunks),
+		status:          UploadStatusUploading,
+		createdAt:       time.Now(),
 	}
 
 	s.sessionsMu.Lock()
@@ -1039,7 +1116,7 @@ func (s *Service) InitChunkedUpload(ctx context.Context, in InitUploadInput) (In
 	return InitUploadOutput{
 		Duplicated:  false,
 		UploadID:    uploadID,
-		ChunkSize:   chunkSize,
+		ChunkSize:   clientChunkSize,
 		TotalChunks: totalChunks,
 	}, nil
 }
@@ -1056,14 +1133,18 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 		return 0, 0, fmt.Errorf("chunkIndex %d out of range [0, %d)", chunkIndex, sess.totalChunks)
 	}
 
-	startOffset := int64(chunkIndex) * chunkSize
-	expectedSize := chunkSize
+	effChunkSize := sess.clientChunkSize
+	if effChunkSize <= 0 {
+		effChunkSize = chunkSize
+	}
+	startOffset := int64(chunkIndex) * effChunkSize
+	expectedSize := effChunkSize
 	if startOffset+expectedSize > sess.sizeBytes {
 		expectedSize = sess.sizeBytes - startOffset
 	}
 
 	// Stage incoming chunk into an isolated temp file so failed/short/concurrent writes never corrupt committed data.
-	chunkTmp, err := os.CreateTemp("", "media-chunk-*")
+	chunkTmp, err := os.CreateTemp(s.tempDir, "media-chunk-*")
 	if err != nil {
 		return 0, 0, fmt.Errorf("create chunk temp file: %w", err)
 	}
@@ -1117,7 +1198,7 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	if sess.completing || sess.tmpFile == nil {
+	if sess.completing || sess.tmpFile == nil || (sess.status != "" && sess.status != UploadStatusUploading) {
 		return 0, 0, fmt.Errorf("upload session %s is already completing or closed", uploadID)
 	}
 
@@ -1151,6 +1232,114 @@ func (s *Service) WriteUploadChunk(_ context.Context, uploadID string, chunkInde
 	return len(sess.received), sess.totalChunks, nil
 }
 
+func snapshotSessionStatus(sess *uploadSession) UploadSessionStatus {
+	var assetCopy *Asset
+	if sess.asset != nil {
+		c := *sess.asset
+		assetCopy = &c
+	}
+	status := sess.status
+	if status == "" {
+		status = UploadStatusUploading
+	}
+	return UploadSessionStatus{
+		UploadID:           sess.id,
+		Status:             status,
+		ReceivedChunks:     len(sess.received),
+		TotalChunks:        sess.totalChunks,
+		StorageChunksDone:  sess.storageChunksDone,
+		StorageChunksTotal: sess.storageChunksTotal,
+		Asset:              assetCopy,
+		Error:              sess.errMsg,
+	}
+}
+
+// GetUploadSessionStatus returns the current state and storage sync progress of an upload session.
+func (s *Service) GetUploadSessionStatus(uploadID string) (UploadSessionStatus, error) {
+	s.sessionsMu.Lock()
+	sess, ok := s.uploadSessions[uploadID]
+	s.sessionsMu.Unlock()
+	if !ok {
+		return UploadSessionStatus{}, ErrUploadSessionNotFound
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return snapshotSessionStatus(sess), nil
+}
+
+// StartCompleteChunkedUpload transitions a complete upload session into detached background processing
+// so client disconnects, mobile screen locks, or proxy timeouts (e.g. Cloudflare 100s) cannot abort it.
+func (s *Service) StartCompleteChunkedUpload(uploadID string, overrideProvider provider.StorageProvider) (UploadSessionStatus, error) {
+	s.sessionsMu.Lock()
+	sess, ok := s.uploadSessions[uploadID]
+	s.sessionsMu.Unlock()
+	if !ok {
+		return UploadSessionStatus{}, ErrUploadSessionNotFound
+	}
+
+	sess.mu.Lock()
+	if sess.status == UploadStatusCompleted || sess.status == UploadStatusProcessing {
+		snap := snapshotSessionStatus(sess)
+		sess.mu.Unlock()
+		return snap, nil
+	}
+	if sess.completing {
+		snap := snapshotSessionStatus(sess)
+		sess.mu.Unlock()
+		return snap, nil
+	}
+	if len(sess.received) < sess.totalChunks {
+		received := len(sess.received)
+		total := sess.totalChunks
+		sess.mu.Unlock()
+		return UploadSessionStatus{}, fmt.Errorf("upload incomplete: received %d/%d chunks", received, total)
+	}
+	for i := 0; i < sess.totalChunks; i++ {
+		if !sess.received[i] {
+			received := len(sess.received)
+			total := sess.totalChunks
+			sess.mu.Unlock()
+			return UploadSessionStatus{}, fmt.Errorf("upload incomplete: missing chunk %d (%d/%d received)", i, received, total)
+		}
+	}
+
+	storageTotal := int((sess.sizeBytes + chunkSize - 1) / chunkSize)
+	if storageTotal <= 0 {
+		storageTotal = 1
+	}
+	sess.completing = true
+	sess.status = UploadStatusProcessing
+	sess.storageChunksDone = 0
+	sess.storageChunksTotal = storageTotal
+	sess.errMsg = ""
+	snap := snapshotSessionStatus(sess)
+	sess.mu.Unlock()
+
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+
+		asset, err := s.completeSessionLocked(bgCtx, sess, overrideProvider, true)
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		sess.completing = false
+		if err != nil {
+			sess.status = UploadStatusFailed
+			sess.errMsg = err.Error()
+			return
+		}
+		assetCopy := asset
+		sess.asset = &assetCopy
+		sess.status = UploadStatusCompleted
+		if sess.storageChunksTotal > 0 {
+			sess.storageChunksDone = sess.storageChunksTotal
+		}
+		// Keep session status entry in memory (temp file already closed/removed) until TTL for polling idempotency.
+	}()
+
+	return snap, nil
+}
+
 func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, overrideProvider provider.StorageProvider) (Asset, error) {
 	s.sessionsMu.Lock()
 	sess, ok := s.uploadSessions[uploadID]
@@ -1160,6 +1349,11 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 	}
 
 	sess.mu.Lock()
+	if sess.status == UploadStatusCompleted && sess.asset != nil {
+		asset := *sess.asset
+		sess.mu.Unlock()
+		return asset, nil
+	}
 	if sess.completing {
 		sess.mu.Unlock()
 		return Asset{}, fmt.Errorf("upload session %s is already completing", uploadID)
@@ -1179,11 +1373,23 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		}
 	}
 	sess.completing = true
+	sess.mu.Unlock()
+
+	return s.completeSessionLocked(ctx, sess, overrideProvider, false)
+}
+
+func (s *Service) completeSessionLocked(ctx context.Context, sess *uploadSession, overrideProvider provider.StorageProvider, keepStatusOnSuccess bool) (Asset, error) {
+	uploadID := sess.id
+	sess.mu.Lock()
 	tmpFile := sess.tmpFile
 	sniff := sess.sniff
 	precomputedSHA := sess.singleChunkSHA
 	expectedSHA := sess.expectedSHA256
 	sess.mu.Unlock()
+
+	if tmpFile == nil {
+		return Asset{}, ErrUploadSessionNotFound
+	}
 
 	keepSession := true
 	defer func() {
@@ -1193,9 +1399,11 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 			sess.mu.Unlock()
 			return
 		}
-		s.sessionsMu.Lock()
-		delete(s.uploadSessions, uploadID)
-		s.sessionsMu.Unlock()
+		if !keepStatusOnSuccess {
+			s.sessionsMu.Lock()
+			delete(s.uploadSessions, uploadID)
+			s.sessionsMu.Unlock()
+		}
 		sess.mu.Lock()
 		sess.tmpFile = nil
 		sess.mu.Unlock()
@@ -1266,6 +1474,12 @@ func (s *Service) CompleteChunkedUpload(ctx context.Context, uploadID string, ov
 		SkipResize:          sess.SkipResize,
 		OverrideProvider:    overrideProvider,
 		Prepared:            &PreparedUpload{TmpFile: tmpFile, SizeBytes: sizeBytes, SHA256: shaHex, Sniff: sniff},
+		onChunkProgress: func(done, total int) {
+			sess.mu.Lock()
+			sess.storageChunksDone = done
+			sess.storageChunksTotal = total
+			sess.mu.Unlock()
+		},
 	}, mimeType, mediaKind)
 	if err != nil {
 		// Retain the validated session and temp file on transient/canceled/upstream failures so /complete can retry without re-uploading chunks.
@@ -1530,20 +1744,97 @@ func extByMIME(mimeType string) string {
 	}
 }
 
-// maybeFastStartMP4 runs fastStartMP4 only when the file is within maxFastStartMP4SizeBytes
-// (because qtfaststart buffers the full file in memory), recomputing size and SHA-256 when replaced.
+// isMP4FastStart inspects top-level MP4 boxes without loading the file into memory.
+// Returns true if a moov atom appears before mdat.
+func isMP4FastStart(f *os.File, size int64) bool {
+	var offset int64
+	var hdr [16]byte
+	for offset+8 <= size {
+		if _, err := f.ReadAt(hdr[:8], offset); err != nil {
+			return false
+		}
+		boxSize := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		boxType := string(hdr[4:8])
+		if boxType == "moov" {
+			return true
+		}
+		if boxType == "mdat" {
+			return false
+		}
+		if boxSize == 1 {
+			if offset+16 > size {
+				return false
+			}
+			if _, err := f.ReadAt(hdr[8:16], offset+8); err != nil {
+				return false
+			}
+			boxSize = int64(binary.BigEndian.Uint64(hdr[8:16]))
+		} else if boxSize == 0 {
+			return false
+		}
+		if boxSize < 8 {
+			return false
+		}
+		offset += boxSize
+	}
+	return false
+}
+
+// maybeFastStartMP4 moves the moov atom to the file head using streaming ffmpeg (-c copy -movflags +faststart)
+// when available (low RAM, works for large MP4s up to 500 MiB), falling back to qt-faststart only <= 32 MiB.
 func maybeFastStartMP4(tmpFile *os.File, sizeBytes int64) (*os.File, int64, string, bool, error) {
-	if sizeBytes > maxFastStartMP4SizeBytes {
-		log.Printf("mp4 faststart skipped: file size %d bytes exceeds safe in-memory limit %d bytes", sizeBytes, maxFastStartMP4SizeBytes)
+	if isMP4FastStart(tmpFile, sizeBytes) {
 		return tmpFile, sizeBytes, "", false, nil
 	}
-	fsFile, err := fastStartMP4(tmpFile)
-	if err != nil {
-		return tmpFile, sizeBytes, "", false, err
+
+	var (
+		fsFile *os.File
+		err    error
+	)
+	if ffmpegPath, lookErr := exec.LookPath("ffmpeg"); lookErr == nil {
+		if sizeBytes > maxFFmpegFastStartMP4SizeBytes {
+			log.Printf("mp4 faststart skipped: file size %d bytes exceeds streaming limit %d bytes", sizeBytes, maxFFmpegFastStartMP4SizeBytes)
+			return tmpFile, sizeBytes, "", false, nil
+		}
+		out, cErr := os.CreateTemp(filepath.Dir(tmpFile.Name()), "media-faststart-*")
+		if cErr != nil {
+			return tmpFile, sizeBytes, "", false, fmt.Errorf("create faststart temp file: %w", cErr)
+		}
+		outPath := out.Name()
+		_ = out.Close()
+
+		remuxCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		cmd := exec.CommandContext(remuxCtx, ffmpegPath,
+			"-nostdin", "-v", "error", "-y",
+			"-i", tmpFile.Name(),
+			"-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4",
+			outPath,
+		)
+		output, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr != nil {
+			_ = os.Remove(outPath)
+			return tmpFile, sizeBytes, "", false, fmt.Errorf("ffmpeg faststart failed: %w (%s)", runErr, strings.TrimSpace(string(output)))
+		}
+		fsFile, err = os.Open(outPath)
+		if err != nil {
+			_ = os.Remove(outPath)
+			return tmpFile, sizeBytes, "", false, fmt.Errorf("open faststart output: %w", err)
+		}
+	} else {
+		if sizeBytes > maxFastStartMP4SizeBytes {
+			log.Printf("mp4 faststart skipped: file size %d bytes exceeds safe in-memory limit %d bytes", sizeBytes, maxFastStartMP4SizeBytes)
+			return tmpFile, sizeBytes, "", false, nil
+		}
+		fsFile, err = fastStartMP4(tmpFile)
+		if err != nil {
+			return tmpFile, sizeBytes, "", false, err
+		}
+		if fsFile == tmpFile {
+			return tmpFile, sizeBytes, "", false, nil
+		}
 	}
-	if fsFile == tmpFile {
-		return tmpFile, sizeBytes, "", false, nil
-	}
+
 	if _, err := fsFile.Seek(0, io.SeekStart); err != nil {
 		_ = fsFile.Close()
 		_ = os.Remove(fsFile.Name())

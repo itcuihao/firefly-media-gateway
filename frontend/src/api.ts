@@ -9,6 +9,15 @@ export class ApiError extends Error {
   }
 }
 
+export function buildPosterUrl(asset: MediaAsset): string {
+  const raw = asset.publicUrl || `/media/${asset.mediaId}`
+  const qIdx = raw.indexOf('?')
+  const base = qIdx >= 0 ? raw.slice(0, qIdx) : raw
+  const query = qIdx >= 0 ? raw.slice(qIdx) : ''
+  const stripped = base.replace(/\/(stream|poster)$/, '').replace(/\.[a-z0-9]+$/i, '')
+  return `${stripped}/poster${query}`
+}
+
 export interface MediaAsset {
   mediaId: string
   provider: string
@@ -396,19 +405,20 @@ export async function uploadMediaWithProgress(options: {
     const chunkLoaded = new Array<number>(totalChunks).fill(0)
     let completedChunks = 0
 
-    const reportProgress = (activeIdx: number) => {
+    const reportProgress = (activeIdx: number, stageOverride?: string) => {
       const loadedBytes = chunkLoaded.reduce((acc, v) => acc + v, 0)
-      const rawPercent = totalBytes > 0 ? Math.floor((loadedBytes / totalBytes) * 95) : 95
-      const percent = Math.min(95, Math.max(1, rawPercent))
+      const rawPercent = totalBytes > 0 ? Math.floor((loadedBytes / totalBytes) * 90) : 90
+      const percent = Math.min(90, Math.max(1, rawPercent))
       onProgress?.({
         percent,
         loadedBytes,
         totalBytes,
         speedBps: calcSpeed(loadedBytes),
         stage:
-          totalChunks > 1
-            ? `正在并发上传分片 (${completedChunks}/${totalChunks})...`
-            : '正在上传文件数据...',
+          stageOverride ||
+          (totalChunks > 1
+            ? `正在上传分片 (${completedChunks + 1}/${totalChunks})...`
+            : '正在上传文件数据...'),
         chunkIndex: activeIdx + 1,
         totalChunks,
       })
@@ -417,6 +427,7 @@ export async function uploadMediaWithProgress(options: {
     const uploadSingleChunkWithRetry = async (index: number) => {
       const start = index * chunkSize
       const end = Math.min(start + chunkSize, totalBytes)
+      const chunkLen = end - start
       const blob = file.slice(start, end)
       const maxAttempts = 3
 
@@ -431,15 +442,24 @@ export async function uploadMediaWithProgress(options: {
             },
             body: blob,
             signal,
-            timeoutMs: 120_000,
+            timeoutMs: 60_000,
             onUploadProgress: (loaded) => {
-              chunkLoaded[index] = loaded
-              reportProgress(index)
+              chunkLoaded[index] = Math.min(loaded, chunkLen)
+              if (loaded >= chunkLen && totalChunks > 1) {
+                reportProgress(index, `正在确认分片 (${index + 1}/${totalChunks})...`)
+              } else {
+                reportProgress(index)
+              }
             },
           })
-          chunkLoaded[index] = end - start
+          chunkLoaded[index] = chunkLen
           completedChunks++
-          reportProgress(index)
+          reportProgress(
+            index,
+            completedChunks >= totalChunks
+              ? '分片已全部送达，准备同步存储...'
+              : `已完成分片 (${completedChunks}/${totalChunks})...`
+          )
           return
         } catch (err: any) {
           const nonRetryable =
@@ -456,42 +476,52 @@ export async function uploadMediaWithProgress(options: {
             throw err
           }
           chunkLoaded[index] = 0
+          reportProgress(index, `分片 ${index + 1}/${totalChunks} 连接抖动，正在重试 (${attempt + 1}/${maxAttempts})...`)
           await new Promise((r) => setTimeout(r, 800 * attempt))
         }
       }
     }
 
-    // Upload chunks with concurrency = 2 to maximize throughput without saturating bandwidth
-    const concurrency = Math.min(2, totalChunks)
-    let nextIndex = 0
-    const workers = Array.from({ length: concurrency }, async () => {
-      while (nextIndex < totalChunks) {
-        const current = nextIndex++
-        await uploadSingleChunkWithRetry(current)
-      }
-    })
-    await Promise.all(workers)
+    // Sequential 5MB chunks avoid splitting weak mobile uplink bandwidth and prevent long stalls at 30MB / 95%.
+    for (let index = 0; index < totalChunks; index++) {
+      await uploadSingleChunkWithRetry(index)
+    }
 
     onProgress?.({
-      percent: 97,
+      percent: 92,
       loadedBytes: totalBytes,
       totalBytes,
       speedBps: calcSpeed(totalBytes),
-      stage: totalChunks > 1 ? '正在服务端合成流媒体与同步存储节点...' : '正在同步至存储节点...',
+      stage: totalChunks > 1 ? '正在提交后台合成与存储同步...' : '正在同步至存储节点...',
       chunkIndex: totalChunks,
       totalChunks,
     })
 
+    interface UploadStatusResponse {
+      uploadId: string
+      status: 'uploading' | 'processing' | 'completed' | 'failed'
+      receivedChunks?: number
+      totalChunks?: number
+      storageChunksDone?: number
+      storageChunksTotal?: number
+      asset?: MediaAsset
+      error?: string
+    }
+
+    // Call async complete so mobile screen locks / Cloudflare 100s timeouts never abort backend storage sync.
     let asset: MediaAsset | null = null
+    let statusResp: UploadStatusResponse | null = null
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        asset = await apiRequest<MediaAsset>(
-          `/api/v1/media/upload/${encodeURIComponent(uploadId)}/complete`,
-          {
-            method: 'POST',
-            signal,
-          }
+        const res = await apiRequest<MediaAsset & Partial<UploadStatusResponse>>(
+          `/api/v1/media/upload/${encodeURIComponent(uploadId)}/complete?async=true`,
+          { method: 'POST', signal }
         )
+        if (res?.mediaId) {
+          asset = res as MediaAsset
+        } else {
+          statusResp = res as UploadStatusResponse
+        }
         break
       } catch (err: any) {
         const transient =
@@ -504,18 +534,66 @@ export async function uploadMediaWithProgress(options: {
         if (signal?.aborted || err?.status === 499 || !transient || attempt === 2) {
           throw err
         }
-        onProgress?.({
-          percent: 97,
-          loadedBytes: totalBytes,
-          totalBytes,
-          speedBps: calcSpeed(totalBytes),
-          stage: '合成连接中断，正在自动重试...',
-          chunkIndex: totalChunks,
-          totalChunks,
-        })
         await new Promise((r) => setTimeout(r, 1500))
       }
     }
+
+    if (!asset && statusResp) {
+      if (statusResp.status === 'completed' && statusResp.asset) {
+        asset = statusResp.asset
+      } else if (statusResp.status === 'failed') {
+        throw new ApiError(statusResp.error || '服务端合成失败', 500)
+      } else {
+        let pollErrors = 0
+        const maxPollErrors = 5
+        const pollStart = Date.now()
+        const maxPollMs = 15 * 60 * 1000
+        while (!asset) {
+          if (signal?.aborted) {
+            throw new ApiError('已停止等待，后台仍会继续同步至存储', 499)
+          }
+          if (Date.now() - pollStart > maxPollMs) {
+            throw new ApiError('等待存储同步超时，请稍后刷新媒体库查看', 504)
+          }
+          const done = statusResp.storageChunksDone || 0
+          const total = statusResp.storageChunksTotal || 0
+          const syncPct = total > 0 ? 92 + Math.min(7, Math.floor((done / total) * 7)) : 93
+          onProgress?.({
+            percent: syncPct,
+            loadedBytes: totalBytes,
+            totalBytes,
+            speedBps: calcSpeed(totalBytes),
+            stage: total > 0 ? `正在同步至存储节点 (${done}/${total})...` : '正在同步至存储节点...',
+            chunkIndex: totalChunks,
+            totalChunks,
+          })
+          await new Promise((r) => setTimeout(r, 1500))
+          try {
+            statusResp = await apiRequest<UploadStatusResponse>(
+              `/api/v1/media/upload/${encodeURIComponent(uploadId)}/status`,
+              { method: 'GET', signal }
+            )
+            pollErrors = 0
+            if (statusResp.status === 'completed' && statusResp.asset) {
+              asset = statusResp.asset
+              break
+            }
+            if (statusResp.status === 'failed') {
+              throw new ApiError(statusResp.error || '服务端合成失败', 500)
+            }
+          } catch (err: any) {
+            if (signal?.aborted || err?.status === 499 || err?.status === 404 || err?.status === 500) {
+              throw err
+            }
+            pollErrors++
+            if (pollErrors >= maxPollErrors) {
+              throw new ApiError('查询同步状态失败，请稍后刷新媒体库查看', err?.status || 0)
+            }
+          }
+        }
+      }
+    }
+
     if (!asset) {
       throw new ApiError('服务端合成响应为空', 500)
     }

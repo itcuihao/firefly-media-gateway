@@ -57,6 +57,7 @@ type Server struct {
 	workerProviders  sync.Map
 	ffmpegSem        chan struct{}
 	localAddr        string
+	startedAt        time.Time
 }
 
 func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, workerAuthToken, publicBaseURL string, privateRules []string, databaseDriver, storageMode, commit string, logger *log.Logger) *Server {
@@ -103,9 +104,14 @@ func NewServer(svc *media.Service, authToken, telegramBotToken, workerBaseURL, w
 		diskCache:        dc,
 		ffmpegSem:        make(chan struct{}, ffmpegConc),
 		localAddr:        ":8080",
+		startedAt:        time.Now().UTC(),
 	}
 	if svc != nil {
 		svc.SetOnSingleUpload(srv.WarmUploadedAsset)
+		svc.SetOnVideoUpload(srv.WarmVideoPoster)
+		if cacheDir != "" {
+			svc.SetTempDir(filepath.Join(filepath.Dir(cacheDir), "tmp"))
+		}
 	}
 	return srv
 }
@@ -149,6 +155,139 @@ func (s *Server) WarmUploadedAsset(asset media.Asset, file *os.File) {
 	}
 }
 
+func (s *Server) posterPath(mediaID string) (string, string) {
+	rootDir := "data/cache"
+	if s.diskCache != nil {
+		rootDir = s.diskCache.Dir()
+	}
+	dir := filepath.Join(rootDir, "posters")
+	return dir, filepath.Join(dir, mediaID+".jpg")
+}
+
+// WarmVideoPoster extracts a single JPEG poster frame from the just-uploaded local video file
+// while it is still on disk (zero round-trip back to Telegram).
+func (s *Server) WarmVideoPoster(asset media.Asset, file *os.File) {
+	if file == nil || asset.ID == "" || !strings.HasPrefix(strings.ToLower(asset.MIMEType), "video/") {
+		return
+	}
+	dir, dst := s.posterPath(asset.ID)
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := s.acquireFFmpegSlot(ctx); err != nil {
+		return
+	}
+	defer s.releaseFFmpegSlot()
+
+	tmpOut := dst + ".tmp"
+	if err := runFFmpegExtractFrame(ctx, file.Name(), "", 0.5, 720, tmpOut); err != nil {
+		if err2 := runFFmpegExtractFrame(ctx, file.Name(), "", 0, 720, tmpOut); err2 != nil {
+			_ = os.Remove(tmpOut)
+			if s.logger != nil {
+				s.logger.Printf("[POSTER] warm failed for %q: %v", asset.ID, provider.RedactCredentials(err2.Error()))
+			}
+			return
+		}
+	}
+	if st, err := os.Stat(tmpOut); err != nil || st.Size() == 0 {
+		_ = os.Remove(tmpOut)
+		return
+	}
+	if err := os.Rename(tmpOut, dst); err != nil {
+		_ = os.Remove(tmpOut)
+	}
+}
+
+func (s *Server) handleGetPoster(w http.ResponseWriter, r *http.Request) {
+	mediaID := cleanMediaID(r.PathValue("mediaId"))
+	if mediaID == "" {
+		s.writeError(w, r, http.StatusBadRequest, "mediaId is required", nil)
+		return
+	}
+
+	asset, err := s.svc.GetMeta(r.Context(), mediaID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	if asset.Status != media.StatusActive {
+		s.writeDomainError(w, r, media.ErrNotFound)
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(asset.MIMEType), "video/") {
+		s.writeError(w, r, http.StatusNotFound, "poster only available for videos", nil)
+		return
+	}
+	if !s.checkAccess(r, asset) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+
+	cacheControl := "public, max-age=31536000, immutable"
+	if !s.isAssetPublic(asset) {
+		cacheControl = "private, no-cache"
+	}
+
+	dir, dst := s.posterPath(mediaID)
+	if _, err := os.Stat(dst); err == nil {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("ETag", fmt.Sprintf("%q", "poster-"+mediaID))
+		http.ServeFile(w, r, dst)
+		return
+	}
+
+	_, sfErr, _ := s.sf.Do("poster:"+mediaID, func() (any, error) {
+		if _, err := os.Stat(dst); err == nil {
+			return dst, nil
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		if err := s.acquireFFmpegSlot(ctx); err != nil {
+			return nil, err
+		}
+		defer s.releaseFFmpegSlot()
+
+		inputArg, ffmpegHeaders := s.videoInput(r, asset)
+		tmpOut := dst + ".tmp"
+		if err := runFFmpegExtractFrame(ctx, inputArg, ffmpegHeaders, 0.5, 720, tmpOut); err != nil {
+			if err2 := runFFmpegExtractFrame(ctx, inputArg, ffmpegHeaders, 0, 720, tmpOut); err2 != nil {
+				_ = os.Remove(tmpOut)
+				return nil, err2
+			}
+		}
+		if st, err := os.Stat(tmpOut); err != nil || st.Size() == 0 {
+			_ = os.Remove(tmpOut)
+			return nil, fmt.Errorf("empty poster frame")
+		}
+		if err := os.Rename(tmpOut, dst); err != nil {
+			_ = os.Remove(tmpOut)
+			return nil, err
+		}
+		return dst, nil
+	})
+	if sfErr != nil {
+		if s.logger != nil {
+			s.logger.Printf("[POSTER] lazy extract failed for %q: %v", mediaID, provider.RedactCredentials(sfErr.Error()))
+		}
+		s.writeError(w, r, http.StatusNotFound, "poster unavailable", sfErr)
+		return
+	}
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("ETag", fmt.Sprintf("%q", "poster-"+mediaID))
+	http.ServeFile(w, r, dst)
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -166,6 +305,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/media/upload/init", s.withAuth(s.handleUploadInit))
 	mux.HandleFunc("POST /api/v1/media/upload/{uploadId}/chunk", s.withAuth(s.handleUploadChunk))
 	mux.HandleFunc("POST /api/v1/media/upload/{uploadId}/complete", s.withAuth(s.handleUploadComplete))
+	mux.HandleFunc("GET /api/v1/media/upload/{uploadId}/status", s.withAuth(s.handleUploadStatus))
 	mux.HandleFunc("POST /api/v1/media/extract-clips", s.withAuth(s.handleExtractClips))
 	mux.HandleFunc("POST /api/v1/media/extract-frames", s.withAuth(s.handleExtractFrames))
 	mux.HandleFunc("GET /api/v1/media", s.handleListMedia)
@@ -178,10 +318,12 @@ func (s *Server) Handler() http.Handler {
 	// Media retrieval endpoints handle access control dynamically in serveMediaBinary
 	mux.HandleFunc("GET /api/v1/media/{mediaId}", s.handleGetMedia)
 	mux.HandleFunc("GET /api/v1/media/{mediaId}/stream", s.handleStream)
+	mux.HandleFunc("GET /api/v1/media/{mediaId}/poster", s.handleGetPoster)
 
 	// Short public URL for media access (same handlers)
 	mux.HandleFunc("GET /media/{mediaId}", s.handleGetMedia)
 	mux.HandleFunc("GET /media/{mediaId}/stream", s.handleStream)
+	mux.HandleFunc("GET /media/{mediaId}/poster", s.handleGetPoster)
 
 	// Provider verification endpoints
 	mux.HandleFunc("POST /api/v1/provider/telegram/verify", s.withAuth(s.handleTelegramVerify))
@@ -215,6 +357,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"time":            time.Now().UTC(),
+		"started_at":      s.startedAt.UTC().Format(time.RFC3339),
 		"commit":          s.commit,
 		"database_driver": s.databaseDriver,
 		"storage_driver":  storageMode,
@@ -444,6 +587,22 @@ func (s *Server) handleUploadComplete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	overrideProvider := s.resolveWorkerProvider(r)
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
+		status, err := s.svc.StartCompleteChunkedUpload(uploadID, overrideProvider)
+		if err != nil {
+			s.writeDomainError(w, r, err)
+			return
+		}
+		if status.Status == media.UploadStatusCompleted && status.Asset != nil {
+			signed := s.signAssetURL(*status.Asset)
+			status.Asset = &signed
+			writeJSON(w, http.StatusOK, status)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, status)
+		return
+	}
+
 	asset, err := s.svc.CompleteChunkedUpload(r.Context(), uploadID, overrideProvider)
 	if err != nil {
 		s.writeDomainError(w, r, err)
@@ -451,6 +610,25 @@ func (s *Server) handleUploadComplete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, s.signAssetURL(asset))
+}
+
+func (s *Server) handleUploadStatus(w http.ResponseWriter, r *http.Request) {
+	uploadID := strings.TrimSpace(r.PathValue("uploadId"))
+	if uploadID == "" {
+		s.writeError(w, r, http.StatusBadRequest, "uploadId is required", nil)
+		return
+	}
+
+	status, err := s.svc.GetUploadSessionStatus(uploadID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	if status.Asset != nil {
+		signed := s.signAssetURL(*status.Asset)
+		status.Asset = &signed
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {

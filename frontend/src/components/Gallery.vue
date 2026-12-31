@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch, inject } from 'vue'
-import { apiRequest, openMediaAsset, copyToClipboard, buildDownloadUrl, extByMIME } from '../api'
+import { apiRequest, openMediaAsset, copyToClipboard, buildDownloadUrl, buildPosterUrl, extByMIME } from '../api'
 import type { MediaAsset } from '../api'
 import FireflySelect from './FireflySelect.vue'
+
+const failedPosterIds = ref<Record<string, boolean>>({})
+function onPosterError(mediaId: string) {
+  failedPosterIds.value[mediaId] = true
+}
 
 const showToast = inject<(msg: string, type?: 'success' | 'error') => void>('showToast', () => {})
 
@@ -312,7 +317,8 @@ onUnmounted(() => {
           </div>
           <!-- Video -->
           <template v-else-if="asset.mimeType.startsWith('video/')">
-            <video v-if="hoveredVideoIds[asset.mediaId]" :src="asset.publicUrl" preload="metadata" muted playsinline></video>
+            <video v-if="hoveredVideoIds[asset.mediaId]" :src="asset.publicUrl" :poster="buildPosterUrl(asset)" preload="metadata" muted playsinline></video>
+            <img v-else-if="!failedPosterIds[asset.mediaId]" :src="buildPosterUrl(asset)" loading="lazy" alt="" style="width:100%; height:100%; object-fit:cover;" @error="onPosterError(asset.mediaId)" @click.stop="markVideoHovered(asset.mediaId)" />
             <div v-else class="thumb-fallback" @click.stop="markVideoHovered(asset.mediaId)">
               <span class="material-symbols-rounded fallback-icon" style="font-size: 48px; color: hsl(var(--md-sys-color-primary));">play_circle</span>
               <span class="fallback-text">点击播放 / 悬停预览</span>
@@ -379,7 +385,7 @@ onUnmounted(() => {
         <div class="m3-dialog-body share-dialog-body">
           <div class="share-preview">
             <img v-if="activeAsset.mimeType.startsWith('image/')" :src="activeAsset.publicUrl" alt="Preview" />
-            <video v-else-if="activeAsset.mimeType.startsWith('video/')" :src="activeAsset.publicUrl" controls preload="metadata" playsinline></video>
+            <video v-else-if="activeAsset.mimeType.startsWith('video/')" :src="activeAsset.publicUrl" :poster="buildPosterUrl(activeAsset)" controls preload="metadata" playsinline></video>
           </div>
 
           <!-- Sharing Links Blocks -->

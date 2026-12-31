@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch, inject } from 'vue'
-import { apiRequest, openMediaAsset, copyToClipboard, uploadMediaWithProgress, buildDownloadUrl, extByMIME } from '../api'
+import { apiRequest, openMediaAsset, copyToClipboard, uploadMediaWithProgress, buildDownloadUrl, buildPosterUrl, extByMIME } from '../api'
 import type { MediaAsset, UploadProgressInfo } from '../api'
 import FireflySelect from './FireflySelect.vue'
+
+const failedPosterIds = ref<Record<string, boolean>>({})
+function onPosterError(mediaId: string) {
+  failedPosterIds.value[mediaId] = true
+}
 
 const props = defineProps({
   triggerUpload: Boolean
@@ -593,11 +598,13 @@ onMounted(() => {
             <span style="font-size: 10px; color: hsl(var(--md-sys-color-on-surface-variant));">HEIC 原图</span>
           </div>
           <div v-else-if="asset.mimeType.startsWith('video/') && asset.status === 'active'" style="position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; background:#0b1014;">
-            <video v-if="hoveredVideoIds[asset.mediaId]" :src="asset.publicUrl" preload="metadata" muted playsinline style="width:100%; height:100%; object-fit:cover;"></video>
+            <video v-if="hoveredVideoIds[asset.mediaId]" :src="asset.publicUrl" :poster="buildPosterUrl(asset)" preload="metadata" muted playsinline style="width:100%; height:100%; object-fit:cover;"></video>
+            <img v-else-if="!failedPosterIds[asset.mediaId]" :src="buildPosterUrl(asset)" loading="lazy" alt="" style="width:100%; height:100%; object-fit:cover;" @error="onPosterError(asset.mediaId)" />
             <div v-else style="display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; color:rgba(255,255,255,0.65);">
               <span class="material-symbols-rounded" style="font-size: 40px; color: hsl(var(--md-sys-color-primary));">play_circle</span>
               <span style="font-size: 11px; color: hsl(var(--md-sys-color-on-surface-variant));">点击播放 / 悬停预览</span>
             </div>
+            <span v-if="!hoveredVideoIds[asset.mediaId] && !failedPosterIds[asset.mediaId]" class="material-symbols-rounded" style="position:absolute; font-size:36px; color:#fff; text-shadow:0 2px 10px rgba(0,0,0,0.65); pointer-events:none;">play_circle</span>
           </div>
           <div v-else-if="asset.mimeType.startsWith('audio/') && asset.status === 'active'" style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; gap:8px; padding:12px;">
             <span class="material-symbols-rounded" style="font-size: 36px; color: hsl(var(--md-sys-color-primary));">music_note</span>
@@ -858,7 +865,7 @@ onMounted(() => {
           <span style="font-size: 13px; color: #fff;">HEIC 格式原图</span>
         </div>
         <div v-else-if="activeAsset.mimeType.startsWith('video/') && activeAsset.status === 'active'" style="width: 100%; border-radius: 16px; background: #000; border: 1px solid rgba(255,255,255,0.08); overflow: hidden;">
-          <video :src="activeAsset.publicUrl" controls preload="metadata" playsinline style="width:100%; max-height:320px; object-fit:contain;"></video>
+          <video :src="activeAsset.publicUrl" :poster="buildPosterUrl(activeAsset)" controls preload="metadata" playsinline style="width:100%; max-height:320px; object-fit:contain;"></video>
         </div>
         <div v-else-if="activeAsset.mimeType.startsWith('audio/') && activeAsset.status === 'active'" style="width: 100%; border-radius: 16px; background: rgba(168,85,247,0.08); border: 1px solid rgba(168,85,247,0.2); padding: 24px; display:flex; flex-direction:column; align-items:center; gap:12px;">
           <span class="material-symbols-rounded" style="font-size: 48px; color: #d8b4fe;">music_note</span>
