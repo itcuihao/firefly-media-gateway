@@ -184,7 +184,7 @@ func (s *Server) WarmVideoPoster(asset media.Asset, file *os.File) {
 	}
 	defer s.releaseFFmpegSlot()
 
-	tmpOut := dst + ".tmp"
+	tmpOut := strings.TrimSuffix(dst, ".jpg") + ".tmp.jpg"
 	if err := runFFmpegExtractFrame(ctx, file.Name(), "", 0.5, 720, tmpOut); err != nil {
 		if err2 := runFFmpegExtractFrame(ctx, file.Name(), "", 0, 720, tmpOut); err2 != nil {
 			_ = os.Remove(tmpOut)
@@ -257,7 +257,7 @@ func (s *Server) handleGetPoster(w http.ResponseWriter, r *http.Request) {
 		defer s.releaseFFmpegSlot()
 
 		inputArg, ffmpegHeaders := s.videoInput(r, asset)
-		tmpOut := dst + ".tmp"
+		tmpOut := strings.TrimSuffix(dst, ".jpg") + ".tmp.jpg"
 		if err := runFFmpegExtractFrame(ctx, inputArg, ffmpegHeaders, 0.5, 720, tmpOut); err != nil {
 			if err2 := runFFmpegExtractFrame(ctx, inputArg, ffmpegHeaders, 0, 720, tmpOut); err2 != nil {
 				_ = os.Remove(tmpOut)
