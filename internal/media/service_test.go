@@ -12,7 +12,9 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -769,5 +771,192 @@ func TestDecoupledClientChunkSizeAndAsyncComplete(t *testing.T) {
 	st2, err := svc.StartCompleteChunkedUpload(initOut.UploadID, nil)
 	if err != nil || st2.Status != UploadStatusCompleted || st2.Asset == nil || st2.Asset.ID != st.Asset.ID {
 		t.Fatalf("expected idempotent completed status, got %+v err=%v", st2, err)
+	}
+}
+
+func TestIsMP4FastStartBoxBounds(t *testing.T) {
+	makeFile := func(data []byte) (*os.File, int64) {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "mp4-box-*")
+		if err != nil {
+			t.Fatalf("create temp file: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if _, err := f.Write(data); err != nil {
+			t.Fatalf("write temp file: %v", err)
+		}
+		return f, int64(len(data))
+	}
+
+	makeBox := func(boxType string, payloadLen uint32) []byte {
+		b := make([]byte, 8+payloadLen)
+		binary.BigEndian.PutUint32(b[0:4], 8+payloadLen)
+		copy(b[4:8], boxType)
+		return b
+	}
+
+	t.Run("moov before mdat", func(t *testing.T) {
+		var buf bytes.Buffer
+		buf.Write(makeBox("ftyp", 4))
+		buf.Write(makeBox("moov", 4))
+		buf.Write(makeBox("mdat", 4))
+		f, sz := makeFile(buf.Bytes())
+		if !isMP4FastStart(f, sz) {
+			t.Fatalf("expected faststart true")
+		}
+	})
+
+	t.Run("mdat before moov", func(t *testing.T) {
+		var buf bytes.Buffer
+		buf.Write(makeBox("ftyp", 4))
+		buf.Write(makeBox("mdat", 4))
+		buf.Write(makeBox("moov", 4))
+		f, sz := makeFile(buf.Bytes())
+		if isMP4FastStart(f, sz) {
+			t.Fatalf("expected faststart false")
+		}
+	})
+
+	t.Run("largesize overflow uint64 max", func(t *testing.T) {
+		var buf bytes.Buffer
+		hdr := make([]byte, 16)
+		binary.BigEndian.PutUint32(hdr[0:4], 1)
+		copy(hdr[4:8], "free")
+		binary.BigEndian.PutUint64(hdr[8:16], math.MaxUint64)
+		buf.Write(hdr)
+		buf.Write(makeBox("moov", 4))
+		f, sz := makeFile(buf.Bytes())
+		if isMP4FastStart(f, sz) {
+			t.Fatalf("expected false on overflowing largesize")
+		}
+	})
+
+	t.Run("largesize exceeds file remaining", func(t *testing.T) {
+		var buf bytes.Buffer
+		hdr := make([]byte, 16)
+		binary.BigEndian.PutUint32(hdr[0:4], 1)
+		copy(hdr[4:8], "free")
+		binary.BigEndian.PutUint64(hdr[8:16], math.MaxInt64-4)
+		buf.Write(hdr)
+		buf.Write(makeBox("moov", 4))
+		f, sz := makeFile(buf.Bytes())
+		if isMP4FastStart(f, sz) {
+			t.Fatalf("expected false when largesize exceeds remaining bytes")
+		}
+	})
+
+	t.Run("box size exceeds remaining bytes", func(t *testing.T) {
+		buf := make([]byte, 16)
+		binary.BigEndian.PutUint32(buf[0:4], 1024)
+		copy(buf[4:8], "free")
+		f, sz := makeFile(buf)
+		if isMP4FastStart(f, sz) {
+			t.Fatalf("expected false when boxSize > size-offset")
+		}
+	})
+}
+
+func TestStartCompleteChunkedUploadTerminalFailureReturnsRealError(t *testing.T) {
+	repo := &fakeRepository{}
+	prov := &fakeProvider{}
+	svc := NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	svc.SetTempDir(t.TempDir())
+
+	payload := []byte("terminal-sha-mismatch-test-payload")
+	initOut, err := svc.InitChunkedUpload(context.Background(), InitUploadInput{
+		Project:          "default",
+		Usage:            "file",
+		FileName:         "bad.txt",
+		DeclaredMIMEType: "text/plain",
+		SizeBytes:        int64(len(payload)),
+		SHA256:           strings.Repeat("0", 64),
+	})
+	if err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, _, err := svc.WriteUploadChunk(context.Background(), initOut.UploadID, 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("write chunk failed: %v", err)
+	}
+
+	if _, err := svc.StartCompleteChunkedUpload(initOut.UploadID, nil); err != nil {
+		t.Fatalf("StartCompleteChunkedUpload failed: %v", err)
+	}
+
+	var st UploadSessionStatus
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = svc.GetUploadSessionStatus(initOut.UploadID)
+		if err != nil {
+			t.Fatalf("GetUploadSessionStatus failed: %v", err)
+		}
+		if st.Status == UploadStatusFailed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st.Status != UploadStatusFailed || !strings.Contains(st.Error, "sha256 mismatch") {
+		t.Fatalf("expected terminal failed sha256 mismatch status, got %+v", st)
+	}
+
+	// Retrying after terminal failure must preserve the real error instead of returning ErrUploadSessionNotFound
+	retrySt, err := svc.StartCompleteChunkedUpload(initOut.UploadID, nil)
+	if err != nil {
+		t.Fatalf("expected terminal failure status instead of error, got %v", err)
+	}
+	if retrySt.Status != UploadStatusFailed || !strings.Contains(retrySt.Error, "sha256 mismatch") {
+		t.Fatalf("expected preserved sha256 mismatch error on retry, got %+v", retrySt)
+	}
+}
+
+func TestMaybeFastStartMP4SkipsUnsupportedTrack(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	inPath := dir + "/tail-moov-timecode.mp4"
+	// Generate a short MP4 with moov at tail and a tmcd data track (similar to phone cameras).
+	cmd := exec.Command(ffmpegPath,
+		"-nostdin", "-v", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.6",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+		"-t", "0.6",
+		"-c:v", "mpeg4", "-c:a", "aac",
+		"-timecode", "00:00:00:00",
+		"-f", "mp4", inPath,
+	)
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("generate test mp4 failed: %v (%s)", runErr, strings.TrimSpace(string(out)))
+	}
+
+	inFile, err := os.Open(inPath)
+	if err != nil {
+		t.Fatalf("open input mp4: %v", err)
+	}
+	defer inFile.Close()
+	st, err := inFile.Stat()
+	if err != nil {
+		t.Fatalf("stat input mp4: %v", err)
+	}
+	if isMP4FastStart(inFile, st.Size()) {
+		t.Fatalf("expected generated mp4 to have moov at tail before faststart")
+	}
+
+	outFile, newSize, newSHA, changed, err := maybeFastStartMP4(inFile, st.Size())
+	if err != nil {
+		t.Fatalf("maybeFastStartMP4 failed: %v", err)
+	}
+	if !changed || outFile == inFile {
+		t.Fatalf("expected faststart to rewrite file, got changed=%v", changed)
+	}
+	defer func() {
+		_ = outFile.Close()
+		_ = os.Remove(outFile.Name())
+	}()
+	if newSize <= 0 || newSHA == "" {
+		t.Fatalf("expected non-empty output and sha256, got size=%d sha=%q", newSize, newSHA)
+	}
+	if !isMP4FastStart(outFile, newSize) {
+		t.Fatalf("expected rewritten mp4 to have moov before mdat")
 	}
 }

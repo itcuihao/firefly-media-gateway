@@ -1278,7 +1278,8 @@ func (s *Service) StartCompleteChunkedUpload(uploadID string, overrideProvider p
 	}
 
 	sess.mu.Lock()
-	if sess.status == UploadStatusCompleted || sess.status == UploadStatusProcessing {
+	if sess.status == UploadStatusCompleted || sess.status == UploadStatusProcessing ||
+		(sess.status == UploadStatusFailed && sess.tmpFile == nil) {
 		snap := snapshotSessionStatus(sess)
 		sess.mu.Unlock()
 		return snap, nil
@@ -1772,7 +1773,7 @@ func isMP4FastStart(f *os.File, size int64) bool {
 		} else if boxSize == 0 {
 			return false
 		}
-		if boxSize < 8 {
+		if boxSize < 8 || boxSize > size-offset {
 			return false
 		}
 		offset += boxSize
@@ -1807,7 +1808,7 @@ func maybeFastStartMP4(tmpFile *os.File, sizeBytes int64) (*os.File, int64, stri
 		cmd := exec.CommandContext(remuxCtx, ffmpegPath,
 			"-nostdin", "-v", "error", "-y",
 			"-i", tmpFile.Name(),
-			"-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4",
+			"-map", "0:V:0", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart", "-f", "mp4",
 			outPath,
 		)
 		output, runErr := cmd.CombinedOutput()
@@ -1820,6 +1821,14 @@ func maybeFastStartMP4(tmpFile *os.File, sizeBytes int64) (*os.File, int64, stri
 		if err != nil {
 			_ = os.Remove(outPath)
 			return tmpFile, sizeBytes, "", false, fmt.Errorf("open faststart output: %w", err)
+		}
+		if st, sErr := fsFile.Stat(); sErr != nil || st.Size() == 0 {
+			_ = fsFile.Close()
+			_ = os.Remove(outPath)
+			if sErr != nil {
+				return tmpFile, sizeBytes, "", false, fmt.Errorf("stat faststart output: %w", sErr)
+			}
+			return tmpFile, sizeBytes, "", false, fmt.Errorf("ffmpeg faststart produced empty output")
 		}
 	} else {
 		if sizeBytes > maxFastStartMP4SizeBytes {

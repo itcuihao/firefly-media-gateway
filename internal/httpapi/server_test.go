@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -914,4 +915,156 @@ func TestAsyncCompleteEndpointAndHealthStartedAt(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for async upload completion")
+}
+
+func TestAsyncCompleteTerminalFailureReturns200WithError(t *testing.T) {
+	repo := &mockRepository{}
+	prov := &mockProvider{url: "http://mock.url"}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	svc.SetTempDir(t.TempDir())
+	srv := NewServer(svc, "test-token", "", "", "", "http://localhost:8080", nil, "sqlite", "direct", "test-commit", log.New(io.Discard, "", 0))
+	handler := srv.Handler()
+
+	payload := []byte("mismatch-payload")
+	initOut, err := svc.InitChunkedUpload(context.Background(), media.InitUploadInput{
+		Project:          "default",
+		Usage:            "file",
+		FileName:         "bad.bin",
+		DeclaredMIMEType: "application/octet-stream",
+		SizeBytes:        int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, _, err := svc.WriteUploadChunk(context.Background(), initOut.UploadID, 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("write chunk failed: %v", err)
+	}
+
+	cReq := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload/"+initOut.UploadID+"/complete?async=true", nil)
+	cReq.Header.Set("Authorization", "Bearer test-token")
+	cRR := httptest.NewRecorder()
+	handler.ServeHTTP(cRR, cReq)
+	if cRR.Code != http.StatusAccepted {
+		t.Fatalf("expected initial 202, got %d: %s", cRR.Code, cRR.Body.String())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := svc.GetUploadSessionStatus(initOut.UploadID)
+		if err != nil {
+			t.Fatalf("GetUploadSessionStatus failed: %v", err)
+		}
+		if st.Status == media.UploadStatusFailed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	retryReq := httptest.NewRequest(http.MethodPost, "/api/v1/media/upload/"+initOut.UploadID+"/complete?async=true", nil)
+	retryReq.Header.Set("Authorization", "Bearer test-token")
+	retryRR := httptest.NewRecorder()
+	handler.ServeHTTP(retryRR, retryReq)
+	if retryRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 on terminal failed retry, got %d: %s", retryRR.Code, retryRR.Body.String())
+	}
+	if !strings.Contains(retryRR.Body.String(), `"status":"failed"`) || !strings.Contains(retryRR.Body.String(), "invalid file type") {
+		t.Fatalf("unexpected terminal failed response: %s", retryRR.Body.String())
+	}
+}
+
+func TestConcurrentWarmAndGetPosterUseUniqueTempFiles(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "sample.mp4")
+	cmd := exec.Command(ffmpegPath,
+		"-nostdin", "-v", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=green:s=160x120:d=0.6",
+		"-t", "0.6",
+		"-c:v", "mpeg4",
+		"-movflags", "+faststart",
+		videoPath,
+	)
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("generate video failed: %v (%s)", runErr, strings.TrimSpace(string(out)))
+	}
+	videoData, err := os.ReadFile(videoPath)
+	if err != nil {
+		t.Fatalf("read video: %v", err)
+	}
+
+	asset := media.Asset{
+		ID:        "poster-race-vid",
+		Provider:  "mock",
+		MIMEType:  "video/mp4",
+		SizeBytes: int64(len(videoData)),
+		Project:   "default",
+		Status:    media.StatusActive,
+	}
+	repo := &mockRepository{asset: asset}
+	prov := &mockProvider{}
+	svc := media.NewService(repo, map[string]provider.StorageProvider{"mock": prov}, "mock", "http://localhost:8080")
+	srv := NewServer(svc, "test-token", "", "", "", "http://localhost:8080", nil, "sqlite", "direct", "test-commit", log.New(io.Discard, "", 0))
+	cacheDir := t.TempDir()
+	dc, err := NewDiskCache(cacheDir, 0, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("new disk cache: %v", err)
+	}
+	srv.diskCache = dc
+	cachedPath, err := srv.diskCache.PutFile(asset.ID+".bin", bytes.NewReader(videoData))
+	if err != nil {
+		t.Fatalf("save cached video: %v", err)
+	}
+	videoFile, err := os.Open(cachedPath)
+	if err != nil {
+		t.Fatalf("open cached video: %v", err)
+	}
+	defer videoFile.Close()
+
+	var wg sync.WaitGroup
+	httpCodes := make(chan int, 4)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.WarmVideoPoster(asset, videoFile)
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/media/"+asset.ID+"/poster", nil)
+			req.SetPathValue("mediaId", asset.ID)
+			rr := httptest.NewRecorder()
+			srv.handleGetPoster(rr, req)
+			httpCodes <- rr.Code
+		}()
+	}
+	wg.Wait()
+	close(httpCodes)
+
+	for code := range httpCodes {
+		if code != http.StatusOK {
+			t.Fatalf("expected 200 for concurrent poster GET, got %d", code)
+		}
+	}
+
+	posterDir, posterFile := srv.posterPath(asset.ID)
+	st, err := os.Stat(posterFile)
+	if err != nil || st.Size() == 0 {
+		t.Fatalf("expected non-empty poster at %s, stat=%v err=%v", posterFile, st, err)
+	}
+	entries, err := os.ReadDir(posterDir)
+	if err != nil {
+		t.Fatalf("read poster dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp.jpg") {
+			t.Fatalf("leftover temp poster file found: %s", e.Name())
+		}
+	}
 }

@@ -184,10 +184,16 @@ func (s *Server) WarmVideoPoster(asset media.Asset, file *os.File) {
 	}
 	defer s.releaseFFmpegSlot()
 
-	tmpOut := strings.TrimSuffix(dst, ".jpg") + ".tmp.jpg"
+	tmpFile, err := os.CreateTemp(dir, strings.TrimSuffix(filepath.Base(dst), ".jpg")+"-*.tmp.jpg")
+	if err != nil {
+		return
+	}
+	tmpOut := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() { _ = os.Remove(tmpOut) }()
+
 	if err := runFFmpegExtractFrame(ctx, file.Name(), "", 0.5, 720, tmpOut); err != nil {
 		if err2 := runFFmpegExtractFrame(ctx, file.Name(), "", 0, 720, tmpOut); err2 != nil {
-			_ = os.Remove(tmpOut)
 			if s.logger != nil {
 				s.logger.Printf("[POSTER] warm failed for %q: %v", asset.ID, provider.RedactCredentials(err2.Error()))
 			}
@@ -195,12 +201,9 @@ func (s *Server) WarmVideoPoster(asset media.Asset, file *os.File) {
 		}
 	}
 	if st, err := os.Stat(tmpOut); err != nil || st.Size() == 0 {
-		_ = os.Remove(tmpOut)
 		return
 	}
-	if err := os.Rename(tmpOut, dst); err != nil {
-		_ = os.Remove(tmpOut)
-	}
+	_ = os.Rename(tmpOut, dst)
 }
 
 func (s *Server) handleGetPoster(w http.ResponseWriter, r *http.Request) {
@@ -257,19 +260,23 @@ func (s *Server) handleGetPoster(w http.ResponseWriter, r *http.Request) {
 		defer s.releaseFFmpegSlot()
 
 		inputArg, ffmpegHeaders := s.videoInput(r, asset)
-		tmpOut := strings.TrimSuffix(dst, ".jpg") + ".tmp.jpg"
+		tmpFile, err := os.CreateTemp(dir, strings.TrimSuffix(filepath.Base(dst), ".jpg")+"-*.tmp.jpg")
+		if err != nil {
+			return nil, err
+		}
+		tmpOut := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer func() { _ = os.Remove(tmpOut) }()
+
 		if err := runFFmpegExtractFrame(ctx, inputArg, ffmpegHeaders, 0.5, 720, tmpOut); err != nil {
 			if err2 := runFFmpegExtractFrame(ctx, inputArg, ffmpegHeaders, 0, 720, tmpOut); err2 != nil {
-				_ = os.Remove(tmpOut)
 				return nil, err2
 			}
 		}
 		if st, err := os.Stat(tmpOut); err != nil || st.Size() == 0 {
-			_ = os.Remove(tmpOut)
 			return nil, fmt.Errorf("empty poster frame")
 		}
 		if err := os.Rename(tmpOut, dst); err != nil {
-			_ = os.Remove(tmpOut)
 			return nil, err
 		}
 		return dst, nil
@@ -596,6 +603,10 @@ func (s *Server) handleUploadComplete(w http.ResponseWriter, r *http.Request) {
 		if status.Status == media.UploadStatusCompleted && status.Asset != nil {
 			signed := s.signAssetURL(*status.Asset)
 			status.Asset = &signed
+			writeJSON(w, http.StatusOK, status)
+			return
+		}
+		if status.Status == media.UploadStatusFailed {
 			writeJSON(w, http.StatusOK, status)
 			return
 		}
